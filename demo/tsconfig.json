@@ -1,12 +1,12 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
-    "lib": ["ESNext", "DOM"],
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
     "types": ["bun"],
     "paths": {
       "@mkja/o-data": ["../src/index.ts"],
       "@mkja/o-data/schema": ["../src/schema.ts"],
-      "@mkja/o-data/parser": ["../src/parser/config.ts"]
+      "@mkja/o-data/parser": ["../src/parser.ts"]
     }
   },
   "include": ["./**/*.ts"],

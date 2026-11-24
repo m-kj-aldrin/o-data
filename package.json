@@ -1,6 +1,6 @@
 {
   "name": "@mkja/o-data",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/m-kj-aldrin/o-data"
@@ -14,15 +14,28 @@
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
-    ".": "./dist/index.js",
-    "./parser": "./dist/parser/config.js",
-    "./schema": "./dist/schema.js"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "default": "./dist/schema.js"
+    },
+    "./parser": {
+      "types": "./dist/parser.d.ts",
+      "default": "./dist/parser.js"
+    }
   },
   "bin": {
-    "o-data": "dist/cli.js"
+    "o-data": "./dist/cli.js"
   },
   "scripts": {
-    "build": "bun x tsc -p tsconfig.build.json"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "build": "tsc -p tsconfig.build.json",
+    "check": "bun run typecheck && bun run test && bun run build",
+    "prepublishOnly": "bun run check"
   },
   "devDependencies": {
     "@types/bun": "latest",

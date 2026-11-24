@@ -1,443 +1,521 @@
-## o-data
+# `@mkja/o-data`
 
-**o-data** is a TypeScript‑first OData 4.01 client and schema generator.
+A TypeScript-first **OData 4.0 / 4.01** client and 4-pass **CSDL XML schema compiler** designed for large enterprise services (such as Microsoft Dynamics 365 / Dataverse) as well as small handwritten schemas.
 
-It has two parts:
+## Highlights
 
-- **Runtime library** – a strongly‑typed client for querying and mutating OData services.
-- **CLI parser / schema generator** – reads an OData CSDL XML document and generates a typed schema module the runtime can consume.
-
----
-
-## Features
-
-- **Schema‑driven, fully typed client**
-  - Describe your service once in a TypeScript schema; get strong types for queries, payloads, and responses.
-- **Fluent query builder**
-  - `$select`, `$expand` (with nested options), `$filter`, `$orderby`, `$top`, `$skip`, `$count`.
-  - `$filter` DSL with navigation, `any` / `all`, enums, dates, and string functions.
-- **Navigation‑aware create/update**
-  - Supports `@odata.bind` for single and collection navigations, deep inserts, and batch references.
-- **Actions & functions**
-  - Bound and unbound operations, with correct URL shapes and parameter serialization.
-- **Batch requests ($batch)**
-  - Same fluent API as the client; queue operations and send them in a single multipart request. GET/query/function outside changesets; create/update/delete/action inside changesets.
-- **Schema generator from CSDL**
-  - CLI reads your OData metadata XML and emits a typed `schema({...})` module.
-  - Powerful include/exclude/masking rules for keeping the generated surface small and relevant.
+- **Instant IDE hover & autocomplete** — The CSDL compiler emits pre-resolved TypeScript `interface`s (`createSchema<ServiceModel>(...)`) instead of evaluating deep recursive conditional types on every keystroke.
+- **Schema-driven serialization (`EdmCodec`)** — URL literals, key segments (single and composite), filter expressions, and JSON payloads are formatted strictly from schema metadata—never guessed from runtime strings or `Date` regexes.
+- **Strict discriminated-union responses (`ODataResult<T>`)** — Check `res.ok` to narrow cleanly between `res.data` + `res.meta` (with `@odata.*` annotations stripped into `res.meta.raw`) and `res.error` (safe against non-JSON HTTP errors and empty `204`/`201` responses).
+- **Method-per-operator typed `$filter` DSL** — `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `contains`, `startswith`, `endswith`, `and`, `or`, `not`, `nav`, `any`, and `all` with nested lambda variable allocation.
+- **Spec-accurate navigation & `$ref` mutations** — `@odata.bind` (bare keys, `[entitySet, key]` tuples for abstract targets, `BatchRef`), deep inserts, collection updates, and explicit `.ref.add()` / `.ref.remove()` / `.ref.set()` / `.ref.delete()`.
+- **Unified resource tree shared with typed callback `$batch`** — `client.batch((b) => ...)` supports named maps, `as const` tuples, dynamic arrays, `b.ref(op)`, and `b.changeset(() => ...)` over the exact same builder API.
+- **First-class server dialects** — Built-in presets `'odata-4.01'` (default), `'odata-4.0'`, and `'dynamics'`, plus custom overrides.
+- **Web Fetch runtime** — Uses standard `Request`, `Response`, and `Headers` (works in Bun, Node 18+, Deno, and browsers).
 
 ---
 
 ## Installation
 
 ```bash
-# with bun
+# Bun
 bun add @mkja/o-data
 
-# or with npm
+# npm
 npm install @mkja/o-data
 
-# or with pnpm
+# pnpm
 pnpm add @mkja/o-data
 
-# or with yarn
+# yarn
 yarn add @mkja/o-data
 ```
 
-The runtime expects a `fetch`‑compatible environment (`Request`, `Response`, `Headers`); it works in modern Node (with `fetch`) and browsers.
+Package entry points:
+
+- `@mkja/o-data` — `OdataClient`, dialect utilities, response/batch/filter/query/codec types & helpers
+- `@mkja/o-data/schema` — `defineSchema`, `createSchema`, `getSchemaIndex`, schema IR & `Edm*` types
+- `@mkja/o-data/parser` — `defineConfig`, `compileCsdl`, `generateSchema`, and the 4 compiler passes (`parseCsdl`, `filterCsdlModel`, `finalizeCsdlModel`, `emitSchemaModule`)
 
 ---
 
-## Runtime: Getting started
+## 1. Authoring or Generating a Schema
 
-### 1. Define or generate a schema
+### Option A: Handwritten schema with `defineSchema`
 
-You can either write a schema by hand:
+For small or custom services, define a typed schema directly in TypeScript using `defineSchema`:
 
 ```ts
 // schema.ts
-import { schema } from "@mkja/o-data/schema";
+import { defineSchema } from "@mkja/o-data/schema";
 
-export const crmSchema = schema({
-  namespace: "Microsoft.Dynamics.CRM",
-  alias: "mscrm",
-  enumtypes: {
+export const crmSchema = defineSchema({
+  namespace: "My.Service",
+  alias: "svc",
+  enums: {
     IncidentStatus: {
       isFlags: false,
-      members: {
-        Active: 0,
-        Resolved: 1,
-        Cancelled: 2,
-      },
+      members: { Active: 0, Resolved: 1, Cancelled: 2 },
     },
   },
-  entitytypes: {
-    Incident: {
+  entityTypes: {
+    Contact: {
+      keys: ["id"],
       properties: {
-        id: { type: "Edm.Guid" },
-        title: { type: "Edm.String" },
-        status: { type: "enum", target: "IncidentStatus" },
+        id: { kind: "primitive", type: "Edm.Guid" },
+        fullName: { kind: "primitive", type: "Edm.String" },
+        email: { kind: "primitive", type: "Edm.String", nullable: true },
+      },
+    },
+    Incident: {
+      keys: ["id"],
+      properties: {
+        id: { kind: "primitive", type: "Edm.Guid" },
+        title: { kind: "primitive", type: "Edm.String" },
+        priority: { kind: "primitive", type: "Edm.Int32" },
+        status: { kind: "enum", target: "IncidentStatus" },
+        dueDate: { kind: "primitive", type: "Edm.Date", nullable: true },
+        createdAt: { kind: "primitive", type: "Edm.DateTimeOffset" },
+      },
+      navigations: {
+        primaryContact: { target: "Contact", collection: false, nullable: true },
+      },
+      entityActions: {
+        Resolve: {
+          parameters: { note: { kind: "primitive", type: "Edm.String", nullable: true } },
+          returnType: { kind: "primitive", type: "Edm.Boolean" },
+        },
       },
     },
   },
-  entitysets: {
-    incidents: { entitytype: "Incident" },
+  entitySets: {
+    contacts: { entityType: "Contact" },
+    incidents: {
+      entityType: "Incident",
+      navigationBindings: { primaryContact: "contacts" },
+    },
   },
 });
 ```
 
-…or generate one from a CSDL XML using the CLI (see **Schema generator (CLI)** below).
+### Option B: Compiled CSDL schema with `createSchema`
 
-### 2. Create an `OdataClient`
+For large services (like Dynamics 365 / Dataverse), run the `o-data` CLI to emit a pre-resolved TypeScript module powered by `createSchema<ServiceModel>(runtime)`. See [CSDL Compiler & CLI](#9-csdl-compiler--cli) below.
+
+---
+
+## 2. Creating an `OdataClient` & Dialect Presets
 
 ```ts
-// client.ts
 import { OdataClient } from "@mkja/o-data";
-import { crmSchema } from "./schema"; // or generated-o-data-schema
+import { crmSchema } from "./schema.js";
 
 const client = new OdataClient(crmSchema, {
-  baseUrl: "https://example.com/api/data/v9.0/",
-  transport: fetch, // any (req: Request) => Promise<Response>
+  baseUrl: "https://example.crm.dynamics.com/api/data/v9.0/",
+  dialect: "dynamics", // 'odata-4.01' (default) | 'odata-4.0' | 'dynamics' | custom config
+  headers: {
+    Authorization: `Bearer ${token}`,
+  },
+  transport: fetch, // optional; defaults to globalThis.fetch
 });
+```
+
+Built-in dialect presets:
+
+| Preset | `OData-Version` / `MaxVersion` | `$batch` Part Paths | `null` on Single Nav `update()` |
+| --- | --- | --- | --- |
+| `'odata-4.01'` *(default)* | `4.01` / `4.01` | `'service-relative'` (`contacts(...)`) | `'patch-null'` (`@odata.bind: null`) |
+| `'odata-4.0'` | `4.0` / `4.0` | `'service-relative'` (`contacts(...)`) | `'delete-ref'` (`DELETE .../nav/$ref`) |
+| `'dynamics'` | `4.0` / `4.0` | `'host-relative'` (`/api/data/v9.0/contacts(...)`) | `'patch-null'` (`@odata.bind: null`) |
+
+You can override any preset field:
+
+```ts
+const client = new OdataClient(crmSchema, {
+  baseUrl: "https://example.com/odata/",
+  dialect: {
+    preset: "odata-4.0",
+    nullNavMode: "patch-null",
+    defaultHeaders: { "X-Custom": "1" },
+  },
+});
+```
+
+### Date & Primitive Types
+
+- **Outputs** (`res.data`): `EdmDate`, `EdmDateTimeOffset`, `EdmTimeOfDay`, `EdmDuration`, `EdmGuid`, and `EdmBinary` are string type aliases—never mutated into `Date` instances at runtime.
+- **Inputs** (filters, payloads, operation params): `Edm.DateTimeOffset` accepts `Date | string` (`Date` values are serialized via `.toISOString()`), while `Edm.Date` strictly accepts `YYYY-MM-DD` strings.
+
+---
+
+## 3. Response Shape (`ODataResult<T>` & `CollectionResult<T>`)
+
+Every client and batch inner operation returns a discriminated union keyed on `res.ok`:
+
+```ts
+const res = await client.entitysets("incidents").query({
+  select: ["id", "title", "status"],
+  count: true,
+});
+
+if (res.ok) {
+  // res.data is narrowed to { readonly id: string; readonly title: string; readonly status: "Active" | "Resolved" | "Cancelled" }[]
+  console.log(res.data);
+
+  // @odata.* and @* annotations live in res.meta (stripped from domain items)
+  console.log(res.meta.count, res.meta.context, res.meta.etag, res.meta.id, res.meta.raw);
+} else {
+  // Safe even on non-JSON 502 HTML or plain-text 401 responses
+  console.error(res.status, res.error.code, res.error.message, res.error.raw);
+}
 ```
 
 ---
 
-## Querying data
-
-OData response shapes: **collections** use `result.value`; **single-entity, CRUD, actions, and functions** use a flat `result` (data at top level alongside `@odata.*` metadata).
+## 4. Querying Data (`$select`, `$expand`, `$orderby`, `$filter`, Pagination)
 
 ### Collection queries
 
 ```ts
-// GET /incidents?$select=title,status&$top=10&$orderby=title asc
-const response = await client.entitysets("incidents").query({
-  select: ["title", "status"],
-  top: 10,
-  orderby: ["title", "asc"],
-});
-
-if (response.ok) {
-  const incidents = response.result.value; // typed by schema + query
-}
-```
-
-### Expands and nested options
-
-```ts
-// GET /incidents?$expand=incident_contact($select=name,email)
-const res = await client.entitysets("incidents").query({
-  expand: {
-    incident_contact: {
-      select: ["name", "email"],
-    },
-  },
-});
-```
-
-### Filter builder
-
-Filters use a small builder DSL that respects your schema:
-
-```ts
-// GET /incidents?$filter=status eq Namespace.IncidentStatus'Active'
-const res = await client.entitysets("incidents").query({
-  filter: (h) => h.clause("status", "eq", "Active"),
-});
-
-// Navigation + logical operators
-const res2 = await client.entitysets("incidents").query({
-  filter: (h) =>
-    h
-      .clause("title", "contains", "Support")
-      .and(
-        h.nav("incident_contact", (nh) =>
-          nh.clause("email", "eq", "user@example.com"),
-        ),
-      ),
-});
-```
-
-Supported operators include `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `contains`, `startswith`, `endswith`.  
-For enums, you can pass either the member name (`"Active"`) or the underlying numeric value (`1`); they are serialized as FQN enum literals.
-
-### Single‑entity queries and navigation
-
-```ts
-// GET /incidents(guid-123)?$select=title
-const incident = await client
-  .entitysets("incidents")
-  .key("guid-123")
-  .query({ select: ["title"] });
-
-// GET /incidents(guid-123)/incident_contact
-const contact = await client
-  .entitysets("incidents")
-  .key("guid-123")
-  .navigate("incident_contact")
-  .query({});
-```
-
----
-
-## Creating and updating entities
-
-The library infers create/update shapes from your schema and takes care of `@odata.bind` and deep inserts.
-
-### Create
-
-```ts
-// Basic create
-const created = await client.entitysets("incidents").create({
-  title: "New incident",
-  description: "Description",
-});
-
-// Create with navigation bind (single‑valued)
-await client.entitysets("incidents").create({
-  title: "Linked to contact",
-  incident_contact: "guid-contact-id", // → "incident_contact@odata.bind": "/contacts(guid-contact-id)"
-});
-
-// Create with collection navigation bind
-await client.entitysets("contacts").create({
-  name: "John",
-  contact_incidents: ["incident-id-1", "incident-id-2"],
-  // → "contact_incidents@odata.bind": ["/incidents(incident-id-1)", "/incidents(incident-id-2)"]
-});
-
-// Deep insert
-await client.entitysets("incidents").create({
-  title: "Deep insert example",
-  incident_contact: {
-    name: "Nested contact",
-    email: "nested@example.com",
-  },
-});
-```
-
-You can control response shape via options:
-
-```ts
-await client.entitysets("incidents").create(
-  { title: "Return representation" },
+const res = await client.entitysets("incidents").query(
   {
-    select: ["title", "description"],
-    prefer: { return_representation: true },
+    select: ["title", "priority", "status"],
+    expand: {
+      primaryContact: {
+        select: ["fullName", "email"],
+        // Nested options also support nested expand, filter, orderby, top, skip, count, search
+      },
+    },
+    orderby: [
+      ["priority", "desc"],
+      ["title", "asc"],
+    ],
+    top: 25,
+    skip: 0,
+    count: true,
+    search: "printer",
+  },
+  {
+    prefer: {
+      maxpagesize: 50,
+      include_annotations: "*",
+    },
+    headers: { "X-Request-Id": "req-42" },
+    signal: controller.signal,
   },
 );
 ```
 
-### Update
+Single-column `orderby` also accepts a single tuple: `orderby: ["title", "asc"]`.
+
+### Typed `$filter` DSL
+
+The `filter` callback receives a strongly typed `FilterBuilder` for the current entity type (including inside `nav()`, `any()`, and `all()`):
 
 ```ts
-// Simple PATCH
-await client.entitysets("incidents").key("guid-123").update({
-  title: "Updated title",
+const res = await client.entitysets("incidents").query({
+  filter: (f) =>
+    f.and(
+      f.eq("status", "Active"),
+      f.ge("priority", 2),
+      f.in("status", ["Active", "Resolved"]),
+      f.contains("title", "Support"),
+      f.not(f.eq("dueDate", null)),
+      f.nav("primaryContact", (c) => c.startswith("email", "ada@")),
+    ),
+});
+```
+
+Supported filter methods:
+
+- `eq`, `ne` — scalar and enum properties (`null` permitted only when property is nullable)
+- `gt`, `ge`, `lt`, `le` — numeric, `Edm.Date`, `Edm.DateTimeOffset`, `Edm.TimeOfDay`, `Edm.Duration`, and `Edm.String`
+- `in` — scalar and enum properties (`readonly ValueType[]`)
+- `contains`, `startswith`, `endswith` — `Edm.String` properties only
+- `and`, `or` — variadic (`f.and(a, b)`) or array (`f.and(clauses)`)
+- `not` — logical negation
+- `nav(singleNav, cb)` — single-valued navigation property traversal
+- `any(collectionNav, cb)`, `all(collectionNav, cb)` — collection lambda quantifiers with automatic nested range variables (`p0`, `p1`, ...)
+
+### Single-entity queries, composite keys, singletons & navigation
+
+```ts
+// Single entity by GUID/string/number key
+const single = await client
+  .entitysets("incidents")
+  .key("11111111-1111-1111-1111-111111111111")
+  .query({ select: ["title", "status"] });
+
+// Composite keys use an object keyed by key property names
+// const line = await client.entitysets("orderLines").key({ orderId: "...", lineNo: 1 }).query();
+
+// Chained navigation (preserves target entity type & EntitySet bindings)
+const contact = await client
+  .entitysets("incidents")
+  .key("11111111-1111-1111-1111-111111111111")
+  .navigate("primaryContact")
+  .query({ select: ["fullName", "email"] });
+
+// Singletons (when defined in the schema)
+// const me = await client.singletons("me").query({ select: ["fullName"] });
+```
+
+### Pagination (`res.next()` & `.paginate()`)
+
+```ts
+// Manual page stepping
+let page = await client.entitysets("incidents").query({ select: ["title"] }, { prefer: { maxpagesize: 50 } });
+while (page.ok) {
+  processItems(page.data);
+  if (!page.next) break;
+  page = await page.next();
+}
+
+// AsyncIterable helper
+for await (const nextPage of client.entitysets("incidents").paginate({ select: ["title"] }, { prefer: { maxpagesize: 50 } })) {
+  if (!nextPage.ok) {
+    console.error(nextPage.error.message);
+    break;
+  }
+  processItems(nextPage.data);
+}
+```
+
+---
+
+## 5. Creating, Updating & Deleting Entities
+
+### `create` & `update`
+
+Navigation properties in `create()` and `update()` accept:
+
+- A bare key (`"guid"` or `123`) when the target entity set is uniquely known from `navigationBindings` or the schema
+- An explicit `[entitySet, key]` tuple (required when targeting an abstract base type such as `crmbaseentity`, or when multiple entity sets share the target type without a binding)
+- `{ "@odata.id": "..." }`
+- A `b.ref(op)` token inside `client.batch(...)`
+- A deep-insert entity object (on `create()`, and inside collection navigation arrays on `update()`)
+- `null` on single-valued navigation `update()` (controlled by `dialect.nullNavMode`)
+
+```ts
+// Basic create (returns data: undefined unless select / return_representation is requested; captures OData-EntityId in meta.id)
+const created = await client.entitysets("incidents").create({
+  title: "Onboard Ada",
+  priority: 1,
+  status: "Active",
+  primaryContact: "22222222-2222-2222-2222-222222222222",
 });
 
-// Repoint single navigation
-await client.entitysets("incidents").key("guid-123").update({
-  incident_contact: "guid-new-contact",
-});
+// Create with projection + Prefer: return=representation (res.data narrows to selected keys!)
+const createdProjected = await client.entitysets("incidents").create(
+  {
+    title: "Deep insert incident",
+    priority: 2,
+    status: "Active",
+    primaryContact: {
+      fullName: "Ada Lovelace",
+      email: "ada@example.com",
+    },
+  },
+  {
+    select: ["id", "title"],
+    prefer: { return_representation: true },
+  },
+);
 
-// Collection navigation operations
+// Update entity & clear a single navigation
 await client
-  .entitysets("contacts")
-  .key("guid-contact")
-  .update({
-    contact_incidents: {
-      add: ["incident-id-3"],
-      remove: ["incident-id-1"],
-    },
-  });
-```
-
-Options for update mirror create: `select`, `prefer.return_representation`, custom headers.
-
----
-
-## Batch requests
-
-Use `client.batch()` to build a `$batch` request with the same fluent API. Operations are queued and sent in a single multipart request:
-
-- **GET, query, function** – outside changesets (read-only)
-- **Create, update, delete, action** – inside changesets (atomic)
-
-```ts
-const batch = client.batch();
-
-batch.entitysets("incidents").query({ select: ["title"], top: 10 });
-batch.entitysets("incidents").create({ title: "New" });
-batch.entitysets("incidents").key("guid-123").update({ title: "Updated" });
-batch.entitysets("incidents").key("guid-456").delete();
-
-const result = await batch.execute();
-```
-
-`batch.execute()` returns a parsed `BatchExecuteResult` with `ok`, `status`, `statusText`, `headers`, and `results` (one `BatchItemResult` per queued operation, in order). Each item has `ok`, `status`, `statusText`, `headers`, and `result` (parsed JSON body). Use `batch.buildRequest()` to obtain the `Request` without sending it.
-
-You can also use `.navigate(...)`, bound and unbound actions, and functions within a batch with the same API as the client.
-
----
-
-## Actions and functions
-
-### Bound actions
-
-```ts
-// POST /incidents(guid-123)/Namespace.assignIncident
-const res = await client
   .entitysets("incidents")
-  .key("guid-123")
-  .action("assignIncident", {
-    parameters: {
-      assigneeId: "guid-user",
+  .key("11111111-1111-1111-1111-111111111111")
+  .update(
+    {
+      title: "Updated title",
+      primaryContact: null,
+    },
+    { headers: { "If-Match": "*" } },
+  );
+```
+
+### `delete`
+
+```ts
+await client
+  .entitysets("incidents")
+  .key("11111111-1111-1111-1111-111111111111")
+  .delete({ headers: { "If-Match": 'W/"1"' } });
+```
+
+---
+
+## 6. Explicit `$ref` Navigation Mutations
+
+Use `.ref` on navigated collection or single resources for standard OData `$ref` link operations:
+
+```ts
+const emailRef = client.entitysets("emails").key(emailId);
+
+// Single-valued navigation $ref
+await emailRef.navigate("regardingobjectid_incident").ref.set(incidentId);
+await emailRef.navigate("regardingobjectid_incident").ref.set(["incidents", incidentId]);
+await emailRef.navigate("regardingobjectid_incident").ref.delete();
+
+// Collection-valued navigation $ref
+await client.entitysets("contacts").key(contactId).navigate("contact_incidents").ref.add(incidentId);
+await client.entitysets("contacts").key(contactId).navigate("contact_incidents").ref.remove(incidentId);
+```
+
+---
+
+## 7. Actions & Functions
+
+Actions and functions work across all four OData scopes—**unbound**, **collection-bound**, **entity-bound**, and **inherited from `baseType`**—with automatic unwrapping of primitive/collection `{ value }` envelopes and zero-parameter shorthand:
+
+```ts
+// Unbound zero-parameter function (no { parameters: {} } wrapper needed)
+const whoami = await client.function("WhoAmI");
+if (whoami.ok) {
+  console.log(whoami.data.UserId);
+}
+
+// Unbound action with complex & scalar parameters
+await client.action("CloseIncident", {
+  IncidentResolution: {
+    incidentid: incidentId,
+    subject: "Resolved",
+    timespent: 15,
+  },
+  Status: 5,
+});
+
+// Entity-bound action (also works after .navigate(...))
+const sent = await client.entitysets("emails").key(emailId).action("SendEmail", {
+  IssueSend: true,
+  TrackingToken: "CRM-001",
+});
+
+// Entity-bound action with an abstract entity parameter using [entitySet, id] tuple
+await client.entitysets("queues").key(queueId).action("AddToQueue", {
+  Target: ["incidents", incidentId],
+});
+
+// Collection-bound action
+await client.entitysets("incidents").action("BulkResolve", {
+  ResolutionSummary: "Batch resolved",
+});
+
+// Entity-bound zero-parameter function with optional CallOptions
+await client.entitysets("incidents").key(incidentId).function("CalculateTotalTime", {
+  headers: { "X-Trace": "1" },
+});
+```
+
+---
+
+## 8. Typed Callback `$batch`
+
+`client.batch((b) => ...)` exposes the same resource builders (`b.entitysets`, `b.singletons`, `b.action`, `b.function`) alongside `b.ref(op)` and `b.changeset(() => ...)`. Contiguous write operations automatically group into atomic changesets while reads stay outside changesets.
+
+Return a **named map**, an **`as const` tuple**, or a **dynamic array**—`res.data` preserves the exact shape with each entry typed as its `ODataResult<...>`:
+
+```ts
+const batchRes = await client.batch((b) => {
+  const contact = b.entitysets("contacts").create({
+    fullName: "Ada Lovelace",
+    email: "ada@example.com",
+  });
+
+  return {
+    existing: b.entitysets("incidents").query({ select: ["title"], top: 5 }),
+    contact,
+    incident: b.entitysets("incidents").create({
+      title: "Onboard Ada",
       priority: 1,
-    },
-  });
+      status: "Active",
+      primaryContact: b.ref(contact), // branded BatchRef<'Contact'>, resolves to exact $Content-ID
+    }),
+  };
+});
 
-if (res.ok) {
-  const ok: boolean = res.result; // mapped from Edm.Boolean (flat at top level)
+if (batchRes.ok) {
+  const { existing, contact, incident } = batchRes.data;
+  if (existing.ok) console.log(existing.data);
+  if (contact.ok) console.log("Created:", contact.meta.id);
+  if (incident.ok) console.log("Incident status:", incident.status);
 }
 ```
 
-### Unbound actions (via imports)
-
-```ts
-// POST /BulkCreate
-const res = await client.action("BulkCreate", {
-  parameters: {
-    entities: ["1", "2", "3"],
-  },
-});
-```
-
-### Bound functions
-
-```ts
-// GET /incidents(guid-123)/Namespace.getRelatedCount(relationType=@relationType)?@relationType='contact'
-const res = await client
-  .entitysets("incidents")
-  .key("guid-123")
-  .function("getRelatedCount", {
-    parameters: { relationType: "contact" },
-  });
-
-if (res.ok) {
-  const count: number = res.result; // flat at top level
-}
-```
-
-### Unbound functions (via imports)
-
-```ts
-// GET /Search(query=@query,entityTypes=@entityTypes)?@query='test'&@entityTypes=...
-const res = await client.function("Search", {
-  parameters: {
-    query: "test",
-    entityTypes: ["Incident", "Contact"],
-  },
-});
-```
-
-For navigation‑typed parameters (actions/functions), you can use the same patterns as for create/update: IDs, `[entityset, id]`, deep insert objects, or arrays thereof; the library converts them to `@odata.bind` or nested objects as needed.
+Use `b.changeset(() => ...)` to split consecutive writes into separate atomic changesets, or `client.buildBatchRequest((b) => ...)` to inspect or sign the multipart `Request` before sending.
 
 ---
 
-## Schema generator (CLI)
+## 9. CSDL Compiler & CLI
 
-The CLI reads an OData CSDL XML document and generates a strongly‑typed schema module that plugs into the runtime.
+The 4-pass CSDL compiler (`@mkja/o-data/parser`) parses all `<Schema>` elements, filters and masks entities/operations, closes inheritance chains (`baseType` inlining) with mark-and-sweep dead-type GC and referential-integrity validation, and emits deterministic pre-resolved TypeScript interfaces.
 
-### 1. Create a config file
-
-Create `odata-parser.config.js` (or `.ts`) in your project root:
+### 1. Create `odata-parser.config.ts` (or `.js`)
 
 ```ts
-// odata-parser.config.ts
-import { defineConfig } from "o-data/parser";
+import { defineConfig } from "@mkja/o-data/parser";
 
 export default defineConfig({
   inputPath: "./metadata.xml",
   outputPath: "./src/schema",
-  wantedEntities: "ALL", // or ['incidents', 'contacts']
-  wantedUnboundActions: "ALL",
-  wantedUnboundFunctions: "ALL",
+  wantedEntities: ["contacts", "incidents", "emails", "queues"],
+  wantedUnboundActions: ["CloseIncident"],
+  wantedUnboundFunctions: ["WhoAmI"],
   excludeFilters: {
-    entities: [/^msdyn_/],          // drop system sets
-    properties: [/^adx_/],          // drop noisy props
+    enums: [/^Internal/i],
+    properties: [/^adx_/i, /^msdyn_/i, /^_.*_value$/],
+    navigations: [/^msdyn_/i],
+    actions: [/^adx_/i, /^msdyn_/i],
+    functions: ["RetrieveMetadataChanges"],
   },
-  selectionMode: "additive",         // or 'only' for strict whitelists
-  // onlyEntities, onlyBoundActions, onlyUnboundActions, mask, ... are available
-});
-```
-
-Running the generator will produce e.g. `src/schema/generated-o-data-schema.ts` that looks like:
-
-```ts
-import { schema } from "o-data/schema";
-
-export const myservice_schema = schema({
-  namespace: "My.Service",
-  alias: "ms",
-  enumtypes: { /* ... */ },
-  complextypes: { /* ... */ },
-  entitytypes: { /* ... */ },
-  entitysets: { /* ... */ },
-  actions: { /* ... */ },
-  functions: { /* ... */ },
-  actionImports: { /* ... */ },
-  functionImports: { /* ... */ },
+  // selectionMode: "only", // use strict allowlists (onlyEntities, onlyBoundActions, ...)
+  mask: {
+    boundActionsByEntity: {
+      crmbaseentity: "ALL",
+    },
+    onlyBoundActionsByEntity: {
+      emails: ["SendEmail"],
+    },
+    onlyBoundFunctionsByEntity: {
+      incidents: ["CalculateTotalTime"],
+    },
+  },
 });
 ```
 
 ### 2. Run the CLI
 
-From your project root:
-
 ```bash
-# using the global CLI name exposed by this package
-npx o-data path/to/odata-parser.config.js
-
-# or (when installed locally in a Node/Bun project)
-bun x o-data path/to/odata-parser.config.js
+bun x o-data path/to/odata-parser.config.ts
+# or
+npx o-data --config path/to/odata-parser.config.js
 ```
 
-If you omit the path, the CLI looks for `odata-parser.config.js` (and then `.ts`) in the current working directory.
+Running without arguments searches the current working directory for `odata-parser.config.{js,mjs,cjs,ts}` and writes `generated-o-data-schema.ts` into `outputPath`.
 
-Then in your code:
+### Programmatic compiler API
 
 ```ts
-import { myservice_schema } from "./schema/generated-o-data-schema";
-import { OdataClient } from "o-data";
+import { compileCsdl, defineConfig, generateSchema } from "@mkja/o-data/parser";
 
-const client = new OdataClient(myservice_schema, {
-  baseUrl: "https://example.com/odata/",
-  transport: fetch,
-});
+const tsModuleSource = compileCsdl(
+  csdlXmlString,
+  defineConfig({
+    inputPath: "memory.xml",
+    outputPath: ".",
+    wantedEntities: "ALL",
+  }),
+);
 ```
-
----
-
-## Status and limitations
-
-- The library is still **early (0.0.x)**; APIs may change.
-- The generator doesn’t yet handle OData operation overloading beyond keeping the first operation per name.
 
 ---
 
 ## Development
 
-- **Build**
-
 ```bash
-bun x tsc -p tsconfig.build.json
+bun run typecheck   # tsc --noEmit across src/ and tests/
+bun run test        # bun test
+bun run build       # tsc -p tsconfig.build.json -> dist/
+bun run check       # typecheck + test + build
 ```
-
-- **Tests**
-
-```bash
-bun test
-```
-
----

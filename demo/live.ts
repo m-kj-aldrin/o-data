@@ -1,6 +1,6 @@
 import { OdataClient } from "@mkja/o-data";
-import { microsoft_dynamics_crm_schema } from "./generated-o-data-schema.ts";
-import { logRequest } from "./log-request.ts";
+import { microsoft_dynamics_crm_schema } from "./generated-o-data-schema.js";
+import { logRequest } from "./log-request.js";
 
 function cookieHeader(): string {
   return [
@@ -11,7 +11,8 @@ function cookieHeader(): string {
 }
 
 const client = new OdataClient(microsoft_dynamics_crm_schema, {
-  baseUrl: process.env.COOP_CRM_BASE_URL ?? "https://example.crm.dynamics.com/api/data/v9.0/",
+  baseUrl: process.env.CRM_BASE_URL ?? "https://example.crm.dynamics.com/api/data/v9.0/",
+  dialect: "dynamics",
   transport: async (request) => {
     await logRequest(request);
     request.headers.set("Cookie", cookieHeader());
@@ -28,11 +29,26 @@ void client;
 //   expand: {
 //     regardingobjectid_incident: { select: ["title"] },
 //   },
+//   filter: (f) => f.contains("subject", "Support"),
+//   top: 10,
 // });
+// if (emails.ok) {
+//   console.log(emails.data);
+// } else {
+//   console.error(emails.error.message);
+// }
+//
+// const whoami = await client.function("WhoAmI");
+// if (whoami.ok) {
+//   console.log("UserId:", whoami.data.UserId);
+// }
 //
 // const close = await client.action("CloseIncident", {
-//   parameters: {
-//     IncidentResolution: { incidentid: "..." },
-//     Status: -1,
+//   IncidentResolution: {
+//     incidentid: "00000000-0000-0000-0000-000000000000",
+//     subject: "Resolved",
+//     timespent: 15,
 //   },
+//   Status: 5,
 // });
+// console.log("Closed:", close.ok);

@@ -1,40 +1,44 @@
 # demo
 
-Local playground for this worktree. Gitignored — not part of the published package.
+Local playground for `@mkja/o-data` v0.2.0. Tracked in the repository (only `.env` and `csdl.xml` are gitignored via `demo/.gitignore`), and excluded from the published npm package via `"files"` in `package.json`.
 
 Use it to:
 
-1. Generate a typed schema from Dynamics CSDL (`csdl.xml`).
-2. Hover types in the editor against that schema (and against a tiny handwritten one).
-3. Optionally send real requests with cookies from `.env`.
+1. Generate a typed `createSchema<ServiceModel>(...)` module from Dynamics CSDL (`csdl.xml`).
+2. Hover pre-resolved entity/operation types in your editor against both the generated schema and a small handwritten `defineSchema(...)` example.
+3. Run mock requests in `playground.ts` or send real requests with credentials from `.env` in `live.ts`.
 
 ## Files
 
 | File | What it is for |
 | --- | --- |
-| `handwritten.ts` | Small `schema()` example. Open this to see inference without CSDL. |
-| `playground.ts` | Generated CRM schema + mock transport. Hover `query` / `update` / `expand` here. |
-| `live.ts` | Same generated schema, real `fetch`. Uncomment a call; needs `.env`. |
-| `odata-parser.config.ts` | Which entities/actions the generator keeps. |
-| `csdl.xml` | Input metadata (large). |
-| `generated-o-data-schema.ts` | Generator output. Do not edit; regenerate instead. |
+| `handwritten.ts` | Small `defineSchema()` example. Open this to see inference without CSDL. |
+| `playground.ts` | Generated CRM schema + mock transport exercising queries, `@odata.bind`, `$ref`, actions/functions, and typed `$batch`. |
+| `live.ts` | Same generated schema with real `fetch` (`CRM_BASE_URL`). Uncomment a call; needs `.env`. |
+| `odata-parser.config.ts` | Compiler config controlling `wantedEntities`, `excludeFilters` (including `enums`), and `mask` allowlists. |
+| `csdl.xml` | Gitignored input metadata (drop your own CSDL XML here before running the CLI). |
+| `generated-o-data-schema.ts` | Compiler output (`createSchema<ServiceModel>(...)`). Regenerate via the CLI rather than editing by hand. |
 
 ## Regenerate the schema
 
-From the repo root:
+Place your `csdl.xml` inside `demo/`, then run from the repo root:
 
 ```bash
 bun src/cli.ts demo/odata-parser.config.ts
+# or, when using the built CLI binary:
+bun x o-data demo/odata-parser.config.ts
 ```
 
-Output is `demo/generated-o-data-schema.ts`. `demo/tsconfig.json` maps `@mkja/o-data/schema` to `src`, so the generated file type-checks against the local library.
+Output is `demo/generated-o-data-schema.ts`. `demo/tsconfig.json` maps `@mkja/o-data`, `@mkja/o-data/schema`, and `@mkja/o-data/parser` to `src/`, so the demo files type-check directly against the local library.
 
 ## Run
 
+From the repo root (or inside `demo/`):
+
 ```bash
-cd demo
-bun playground.ts
-bun --env-file=.env live.ts
+bun demo/handwritten.ts
+bun demo/playground.ts
+bun --env-file=demo/.env demo/live.ts
 ```
 
 `live.ts` does not send anything until you uncomment a request.

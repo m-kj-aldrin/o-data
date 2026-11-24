@@ -1,4 +1,4 @@
-import { defineConfig } from "../src/parser/config";
+import { defineConfig } from "@mkja/o-data/parser";
 
 export default defineConfig({
   inputPath: "csdl.xml",
@@ -14,15 +14,11 @@ export default defineConfig({
     "activityparties",
   ],
   excludeFilters: {
-    properties: [
-      "adx",
-      "lms",
-      "msdyn",
-      "^coop_(?!customerid$|personalnumber$|kimcustomerid$|resolvedon$)",
-    ],
-    navigations: ["^coop_(?!customerid$|personalnumber$|kimcustomerid$)"],
-    actions: ["adx", "msdyn"],
-    functions: ["Retrieve"],
+    enums: [/^Internal/i],
+    properties: [/^adx_/i, /^lms_/i, /^msdyn_/i, /^_.*_value$/],
+    navigations: [/^msdyn_/i],
+    actions: [/^adx_/i, /^msdyn_/i],
+    functions: ["RetrieveMetadataChanges"],
   },
   wantedUnboundActions: ["CloseIncident"],
   wantedUnboundFunctions: ["WhoAmI"],
@@ -30,15 +26,17 @@ export default defineConfig({
     boundActionsByEntity: {
       crmbaseentity: "ALL",
       teams: "ALL",
-      contacts: "ALL",
-      incidents: "ALL",
       systemuser: "ALL",
     },
     boundFunctionsByEntity: {
-      incident: "ALL",
+      crmbaseentity: "ALL",
     },
     onlyBoundActionsByEntity: {
       emails: ["SendEmail"],
+      queues: ["AddToQueue"],
+    },
+    onlyBoundFunctionsByEntity: {
+      incidents: ["CalculateTotalTime"],
     },
   },
 });

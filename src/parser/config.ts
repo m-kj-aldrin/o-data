@@ -1,180 +1,270 @@
 /**
- * High-level negative filters applied by name.
- * Each array is interpreted as a list of strings or RegExp patterns.
- * For strings, the parser internally does `new RegExp(pattern)`.
+ * High-level negative filters applied by name or regular expression pattern.
+ * String patterns are compiled via `new RegExp(pattern)`.
  */
 export interface ExcludeFilters {
-  /**
-   * Entity set names to exclude, e.g. ['^msdyn', /^tmp_/].
-   * Applied to entity set names, not type names.
-   */
-  entities?: (string | RegExp)[];
+  /** Entity set or entity type names to exclude. */
+  readonly entities?: readonly (string | RegExp)[];
 
-  /**
-   * Complex type names to exclude (FQN or short name patterns).
-   */
-  complexTypes?: (string | RegExp)[];
+  /** Complex type names to exclude (short name or FQN). */
+  readonly complexTypes?: readonly (string | RegExp)[];
 
-  /**
-   * Action names to exclude (bound and unbound).
-   */
-  actions?: (string | RegExp)[];
+  /** Enum type names to exclude (short name or FQN). */
+  readonly enums?: readonly (string | RegExp)[];
 
-  /**
-   * Function names to exclude (bound and unbound).
-   */
-  functions?: (string | RegExp)[];
+  /** Action names to exclude (bound and unbound). */
+  readonly actions?: readonly (string | RegExp)[];
 
-  /**
-   * Structural property names to exclude on all entity and complex types.
-   * Example: ['^adx', '^coop_(?!customerid$|personalnumber$|kimcustomerid$)'].
-   */
-  properties?: (string | RegExp)[];
+  /** Function names to exclude (bound and unbound). */
+  readonly functions?: readonly (string | RegExp)[];
 
-  /**
-   * Navigation property names to exclude on all entity types.
-   */
-  navigations?: (string | RegExp)[];
+  /** Structural property names to exclude across entity and complex types. */
+  readonly properties?: readonly (string | RegExp)[];
+
+  /** Navigation property names to exclude across entity and complex types. */
+  readonly navigations?: readonly (string | RegExp)[];
 }
 
 /**
- * Hard masks that run after discovery and selection mode.
- * Masks have higher precedence than `wanted*` and `only*` lists.
+ * Hard masks evaluated with higher precedence than `wanted*` and `only*` rules.
  */
 export interface MaskRules {
   /**
-   * Entity set or entity type names to completely hide.
-   * Matches against entity set name, short type name, or FQN.
+   * Entity set or entity type names to hide completely.
+   * Matches against entity set name, singleton name, short entity type name, or FQN.
    */
-  entities?: (string | RegExp)[];
+  readonly entities?: readonly (string | RegExp)[];
 
   /**
    * Per-entity masks for bound actions.
-   * Key: entity identifier (set name, short type name, or FQN).
-   * Value:
-   *   - 'ALL' → mask all bound actions for that entity.
-   *   - string[] / RegExp[] → mask only matching bound actions.
+   * Keys match entity set name, singleton name, short type name, or FQN.
    */
-  boundActionsByEntity?: Record<string, (string | RegExp)[] | 'ALL'>;
+  readonly boundActionsByEntity?: Readonly<Record<string, readonly (string | RegExp)[] | 'ALL'>>;
 
   /**
    * Per-entity masks for bound functions.
-   * Shape is identical to `boundActionsByEntity` but for functions.
+   * Keys match entity set name, singleton name, short type name, or FQN.
    */
-  boundFunctionsByEntity?: Record<string, (string | RegExp)[] | 'ALL'>;
+  readonly boundFunctionsByEntity?: Readonly<Record<string, readonly (string | RegExp)[] | 'ALL'>>;
+
+  /** Global masks for unbound actions (matches operation name, FQN, or import name). */
+  readonly unboundActions?: readonly (string | RegExp)[];
+
+  /** Global masks for unbound functions (matches operation name, FQN, or import name). */
+  readonly unboundFunctions?: readonly (string | RegExp)[];
 
   /**
-   * Global masks for unbound actions (by operation name).
+   * Per-entity allowlist for bound actions.
+   * Keys match entity set name, singleton name, short type name, or FQN.
    */
-  unboundActions?: (string | RegExp)[];
+  readonly onlyBoundActionsByEntity?: Readonly<Record<string, readonly (string | RegExp)[]>>;
 
   /**
-   * Global masks for unbound functions (by operation name).
+   * Per-entity allowlist for bound functions.
+   * Keys match entity set name, singleton name, short type name, or FQN.
    */
-  unboundFunctions?: (string | RegExp)[];
-
-  /**
-   * Per-entity whitelist for bound actions.
-   * Key: entity identifier (set name, short type name, or FQN).
-   * Value: names / patterns of bound actions to KEEP for that entity.
-   * When a rule exists for an entity, any non-matching bound action
-   * on that entity is implicitly removed.
-   */
-  onlyBoundActionsByEntity?: Record<string, (string | RegExp)[]>;
+  readonly onlyBoundFunctionsByEntity?: Readonly<Record<string, readonly (string | RegExp)[]>>;
 }
 
 /**
- * How `only*` lists are interpreted.
- * - 'additive' (default): start from `wanted*` + dependencies, then filter.
- * - 'only': treat `only*` lists as hard whitelists.
+ * Controls how `only*` lists are interpreted.
+ * - `'additive'` (default): start from `wanted*` + dependencies, then apply exclusions and masks.
+ * - `'only'`: treat provided `only*` lists as hard allowlists (honoring empty arrays `[]`).
  */
 export type SelectionMode = 'additive' | 'only';
 
 /**
- * Top-level configuration for the schema generator.
- * This is what you pass to `defineConfig` in `odata-parser.config.ts`.
+ * Configuration passed to `defineConfig` or `compileCsdl`.
  */
 export interface ParserConfig {
-  /**
-   * Path to the CSDL XML file, relative to the config file.
-   */
-  inputPath: string;
+  /** Path to the CSDL XML file, relative to the config file. */
+  readonly inputPath: string;
+
+  /** Directory where `generated-o-data-schema.ts` will be written, relative to the config file. */
+  readonly outputPath: string;
 
   /**
-   * Directory where the generated TypeScript schema file will be written.
-   * The generator will write `<outputPath>/generated-o-data-schema.ts`.
+   * Wanted entity set / singleton names, or `'ALL'`.
+   * Navigations never introduce entity sets outside an explicit array.
    */
-  outputPath: string;
+  readonly wantedEntities?: readonly string[] | 'ALL';
 
-  /**
-   * List of entity set names you explicitly care about, or 'ALL'.
-   * - When array: acts as a whitelist for entity sets discovered via
-   *   the entity container and navigation; navs never introduce sets
-   *   that are not in this list.
-   * - When 'ALL': include all entity sets (still subject to excludes/masks).
-   */
-  wantedEntities?: string[] | 'ALL';
+  /** Unbound action names (or import names) to include, or `'ALL'`. */
+  readonly wantedUnboundActions?: readonly string[] | 'ALL';
 
-  /**
-   * Unbound actions to include, or 'ALL' for all unbound actions.
-   * Exclude filters and masks still apply on top.
-   */
-  wantedUnboundActions?: string[] | 'ALL';
+  /** Unbound function names (or import names) to include, or `'ALL'`. */
+  readonly wantedUnboundFunctions?: readonly string[] | 'ALL';
 
-  /**
-   * Unbound functions to include, or 'ALL' for all unbound functions.
-   * Exclude filters and masks still apply on top.
-   */
-  wantedUnboundFunctions?: string[] | 'ALL';
+  /** Name/pattern exclusions. */
+  readonly excludeFilters?: ExcludeFilters;
 
-  /**
-   * Name-based negative filters applied early in discovery.
-   * Use these for broad "never include X" rules.
-   */
-  excludeFilters?: ExcludeFilters;
+  /** Selection mode (`'additive'` default or `'only'`). */
+  readonly selectionMode?: SelectionMode;
 
-  /**
-   * Controls whether `only*` lists act as hard whitelists.
-   * - 'additive' (default): `wanted*` + dependencies → filter → masks.
-   * - 'only': final entities/operations must also be present in the
-   *   corresponding `only*` list, if provided.
-   */
-  selectionMode?: SelectionMode;
+  /** Hard entity allowlist when `selectionMode === 'only'` (set, singleton, short type, or FQN). */
+  readonly onlyEntities?: readonly string[];
 
-  /**
-   * Additional whitelist for entity sets / types when `selectionMode === 'only'`.
-   * Entries can be entity set names or short entity type names.
-   */
-  onlyEntities?: string[];
+  /** Hard bound-action allowlist when `selectionMode === 'only'`. */
+  readonly onlyBoundActions?: readonly string[];
 
-  /**
-   * Global whitelist for bound actions when `selectionMode === 'only'`.
-   * Keeps only actions whose name appears here (after excludes/masks).
-   */
-  onlyBoundActions?: string[];
+  /** Hard bound-function allowlist when `selectionMode === 'only'`. */
+  readonly onlyBoundFunctions?: readonly string[];
 
-  /**
-   * Global whitelist for bound functions when `selectionMode === 'only'`.
-   */
-  onlyBoundFunctions?: string[];
+  /** Hard unbound-action allowlist when `selectionMode === 'only'`. */
+  readonly onlyUnboundActions?: readonly string[];
 
-  /**
-   * Global whitelist for unbound actions when `selectionMode === 'only'`.
-   */
-  onlyUnboundActions?: string[];
+  /** Hard unbound-function allowlist when `selectionMode === 'only'`. */
+  readonly onlyUnboundFunctions?: readonly string[];
 
-  /**
-   * Global whitelist for unbound functions when `selectionMode === 'only'`.
-   */
-  onlyUnboundFunctions?: string[];
-
-  /**
-   * Hard masks and per-entity operation rules that run after discovery
-   * and selection mode. Masks always win over `wanted*` and `only*`.
-   */
-  mask?: MaskRules;
+  /** Hard masks and per-entity allowlists evaluated with highest precedence. */
+  readonly mask?: MaskRules;
 }
 
+/**
+ * Identity helper providing TypeScript validation and autocomplete in `odata-parser.config.ts`.
+ */
 export function defineConfig(config: ParserConfig): ParserConfig {
   return config;
+}
+
+/** @internal Compiled regular-expression exclusion lists. */
+export interface NormalizedExcludeFilters {
+  readonly entities: readonly RegExp[];
+  readonly complexTypes: readonly RegExp[];
+  readonly enums: readonly RegExp[];
+  readonly actions: readonly RegExp[];
+  readonly functions: readonly RegExp[];
+  readonly properties: readonly RegExp[];
+  readonly navigations: readonly RegExp[];
+}
+
+/** @internal Compiled mask rule matcher structures. */
+export interface NormalizedMaskRules {
+  readonly entities: readonly RegExp[];
+  readonly boundActionsByEntity: ReadonlyMap<string, { readonly all: boolean; readonly patterns: readonly RegExp[] }>;
+  readonly boundFunctionsByEntity: ReadonlyMap<string, { readonly all: boolean; readonly patterns: readonly RegExp[] }>;
+  readonly unboundActions: readonly RegExp[];
+  readonly unboundFunctions: readonly RegExp[];
+  readonly onlyBoundActionsByEntity: ReadonlyMap<string, readonly RegExp[]>;
+  readonly onlyBoundFunctionsByEntity: ReadonlyMap<string, readonly RegExp[]>;
+}
+
+function compilePattern(pattern: string | RegExp): RegExp {
+  if (typeof pattern === 'string') {
+    return new RegExp(pattern);
+  }
+  // Strip stateful global/sticky flags so repeated `.test()` calls stay deterministic.
+  if (pattern.global || pattern.sticky) {
+    return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
+  }
+  return pattern;
+}
+
+/** @internal Compiles an array of string or RegExp patterns into stateless RegExps. */
+export function compilePatterns(patterns?: readonly (string | RegExp)[]): readonly RegExp[] {
+  if (!patterns || patterns.length === 0) {
+    return [];
+  }
+  return patterns.map(compilePattern);
+}
+
+/** @internal Checks whether any candidate string matches any compiled pattern. */
+export function matchesAnyPattern(
+  patterns: readonly RegExp[],
+  ...candidates: readonly (string | undefined)[]
+): boolean {
+  if (patterns.length === 0) {
+    return false;
+  }
+  for (const candidate of candidates) {
+    if (candidate === undefined) {
+      continue;
+    }
+    for (const pattern of patterns) {
+      if (pattern.test(candidate)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** @internal Normalizes `ExcludeFilters` into compiled RegExp arrays. */
+export function normalizeExcludeFilters(filters?: ExcludeFilters): NormalizedExcludeFilters {
+  return {
+    entities: compilePatterns(filters?.entities),
+    complexTypes: compilePatterns(filters?.complexTypes),
+    enums: compilePatterns(filters?.enums),
+    actions: compilePatterns(filters?.actions),
+    functions: compilePatterns(filters?.functions),
+    properties: compilePatterns(filters?.properties),
+    navigations: compilePatterns(filters?.navigations),
+  };
+}
+
+function normalizeByEntityMaskMap(
+  input?: Readonly<Record<string, readonly (string | RegExp)[] | 'ALL'>>,
+): ReadonlyMap<string, { readonly all: boolean; readonly patterns: readonly RegExp[] }> {
+  const map = new Map<string, { readonly all: boolean; readonly patterns: readonly RegExp[] }>();
+  if (!input) {
+    return map;
+  }
+  for (const [entityKey, rule] of Object.entries(input)) {
+    if (rule === 'ALL') {
+      map.set(entityKey, { all: true, patterns: [] });
+    } else {
+      map.set(entityKey, { all: false, patterns: compilePatterns(rule) });
+    }
+  }
+  return map;
+}
+
+function normalizeByEntityOnlyMap(
+  input?: Readonly<Record<string, readonly (string | RegExp)[]>>,
+): ReadonlyMap<string, readonly RegExp[]> {
+  const map = new Map<string, readonly RegExp[]>();
+  if (!input) {
+    return map;
+  }
+  for (const [entityKey, patterns] of Object.entries(input)) {
+    map.set(entityKey, compilePatterns(patterns));
+  }
+  return map;
+}
+
+/** @internal Assigns a key safely as an own enumerable data property (immune to `__proto__` setter). */
+export function setOwnProperty<T>(record: Record<string, T>, key: string, value: T): void {
+  if (key === '__proto__') {
+    Object.defineProperty(record, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    record[key] = value;
+  }
+}
+
+/** @internal Copies all own enumerable entries safely from `source` into `target`. */
+export function assignOwnProperties<T>(
+  target: Record<string, T>,
+  source: Readonly<Record<string, T>>,
+): void {
+  for (const [key, value] of Object.entries(source)) {
+    setOwnProperty(target, key, value);
+  }
+}
+
+/** @internal Normalizes `MaskRules` into compiled Maps and RegExp arrays. */
+export function normalizeMaskRules(mask?: MaskRules): NormalizedMaskRules {
+  return {
+    entities: compilePatterns(mask?.entities),
+    boundActionsByEntity: normalizeByEntityMaskMap(mask?.boundActionsByEntity),
+    boundFunctionsByEntity: normalizeByEntityMaskMap(mask?.boundFunctionsByEntity),
+    unboundActions: compilePatterns(mask?.unboundActions),
+    unboundFunctions: compilePatterns(mask?.unboundFunctions),
+    onlyBoundActionsByEntity: normalizeByEntityOnlyMap(mask?.onlyBoundActionsByEntity),
+    onlyBoundFunctionsByEntity: normalizeByEntityOnlyMap(mask?.onlyBoundFunctionsByEntity),
+  };
 }
