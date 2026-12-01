@@ -160,12 +160,76 @@ function compilePattern(pattern: string | RegExp): RegExp {
   return pattern;
 }
 
-/** @internal Compiles an array of string or RegExp patterns into stateless RegExps. */
+function canMergePatternSource(source: string): boolean {
+  // Conservatively avoid merging patterns with backreferences or named capture groups.
+  return !/\\[1-9]|\(\?</.test(source);
+}
+
+/** @internal Compiles an array of string or RegExp patterns into stateless RegExps, merging same-flag patterns when safe. */
 export function compilePatterns(patterns?: readonly (string | RegExp)[]): readonly RegExp[] {
   if (!patterns || patterns.length === 0) {
     return [];
   }
-  return patterns.map(compilePattern);
+  if (patterns.length === 1) {
+    return [compilePattern(patterns[0]!)];
+  }
+
+  const compiled = patterns.map(compilePattern);
+  const byFlags = new Map<string, RegExp[]>();
+  const unmergeable: RegExp[] = [];
+
+  for (let i = 0; i < compiled.length; i++) {
+    const re = compiled[i]!;
+    if (!canMergePatternSource(re.source)) {
+      unmergeable.push(re);
+      continue;
+    }
+    let list = byFlags.get(re.flags);
+    if (!list) {
+      list = [];
+      byFlags.set(re.flags, list);
+    }
+    list.push(re);
+  }
+
+  const result: RegExp[] = [];
+  for (const [flags, group] of byFlags.entries()) {
+    if (group.length === 1) {
+      result.push(group[0]!);
+    } else {
+      const mergedSource = group.map((r) => `(?:${r.source})`).join('|');
+      result.push(new RegExp(mergedSource, flags));
+    }
+  }
+  for (let i = 0; i < unmergeable.length; i++) {
+    result.push(unmergeable[i]!);
+  }
+  return result;
+}
+
+/** @internal Fast zero-rest-array check for a single candidate string. */
+export function matchesPattern(patterns: readonly RegExp[], candidate: string): boolean {
+  for (let i = 0; i < patterns.length; i++) {
+    if (patterns[i]!.test(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** @internal Fast zero-rest-array check for two candidate strings. */
+export function matchesEitherPattern(
+  patterns: readonly RegExp[],
+  candidateA: string,
+  candidateB: string,
+): boolean {
+  for (let i = 0; i < patterns.length; i++) {
+    const re = patterns[i]!;
+    if (re.test(candidateA) || re.test(candidateB)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** @internal Checks whether any candidate string matches any compiled pattern. */
@@ -176,12 +240,13 @@ export function matchesAnyPattern(
   if (patterns.length === 0) {
     return false;
   }
-  for (const candidate of candidates) {
+  for (let c = 0; c < candidates.length; c++) {
+    const candidate = candidates[c];
     if (candidate === undefined) {
       continue;
     }
-    for (const pattern of patterns) {
-      if (pattern.test(candidate)) {
+    for (let p = 0; p < patterns.length; p++) {
+      if (patterns[p]!.test(candidate)) {
         return true;
       }
     }

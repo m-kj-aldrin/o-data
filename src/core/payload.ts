@@ -304,6 +304,88 @@ export type SerializedEntityPayload = {
   readonly nullNavDeletes: readonly string[];
 };
 
+const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([]);
+const DEFAULT_INLINE_DIALECT: ResolvedDialectConfig = {
+  preset: 'odata-4.01',
+  odataVersion: '4.01',
+  odataMaxVersion: '4.01',
+  batchPathMode: 'service-relative',
+  nullNavMode: 'patch-null',
+  defaultHeaders: {},
+};
+
+function serializeBindValue(
+  entityTypeName: string,
+  containerName: string | undefined,
+  navName: string,
+  navTarget: string,
+  value: unknown,
+  index: SchemaIndex,
+  dialect: ResolvedDialectConfig,
+  onBatchRef: () => void,
+): { readonly kind: 'bind'; readonly value: string | BatchRef } | { readonly kind: 'deep'; readonly value: Record<string, unknown> } {
+  if (isBatchRef(value)) {
+    onBatchRef();
+    return { kind: 'bind', value };
+  }
+
+  if (isODataIdObject(value)) {
+    return { kind: 'bind', value: value['@odata.id'] };
+  }
+
+  if (isNavBindTuple(value)) {
+    return { kind: 'bind', value: resolveTupleBindingSegment(value, navTarget, index) };
+  }
+
+  if (typeof value === 'string' || typeof value === 'number') {
+    const targetSet = resolveTargetEntitySet(index, containerName, navName, navTarget);
+    if (!targetSet) {
+      throw new Error(
+        `Cannot bind navigation "${navName}" on "${entityTypeName}" using a bare key because target type "${navTarget}" is abstract or has no unique entity set. Pass an explicit [entitySet, key] tuple, BatchRef, or deep-insert object.`,
+      );
+    }
+    return { kind: 'bind', value: formatKeyRefSegment(targetSet, value, navTarget, index) };
+  }
+
+  if (isPlainRecord(value)) {
+    if (isExactCompositeKeyObject(value, navTarget, index)) {
+      const targetSet = resolveTargetEntitySet(index, containerName, navName, navTarget);
+      if (!targetSet) {
+        throw new Error(
+          `Cannot bind navigation "${navName}" on "${entityTypeName}" using a composite key because target type "${navTarget}" is abstract or has no unique entity set. Pass an explicit [entitySet, key] tuple or BatchRef.`,
+        );
+      }
+      return { kind: 'bind', value: formatKeyRefSegment(targetSet, value, navTarget, index) };
+    }
+
+    const targetSet = resolveTargetEntitySet(index, containerName, navName, navTarget);
+    const explicitODataType =
+      typeof value['@odata.type'] === 'string'
+        ? value['@odata.type'].replace(/^#/, '')
+        : undefined;
+    const deepEntityType =
+      explicitODataType && index.getEntityType(explicitODataType)
+        ? explicitODataType
+        : navTarget;
+    const nested = serializeEntityPayload({
+      mode: 'create',
+      entityTypeName: deepEntityType,
+      ...(targetSet !== undefined ? { containerName: targetSet } : {}),
+      data: value,
+      index,
+      dialect,
+    });
+    if (nested.hasBatchRefs) {
+      onBatchRef();
+    }
+    return { kind: 'deep', value: nested.body };
+  }
+
+  throw new Error(
+    `Unsupported navigation value for "${navName}" on "${entityTypeName}": got ${typeof value}`,
+  );
+}
+
 /**
  * Serializes a create or update payload into an OData JSON request body using schema `TypeRef`s,
  * `@odata.bind` bindings (supporting bare keys, `[entitySet, key]` tuples, `BatchRef`s, and
@@ -319,78 +401,15 @@ export function serializeEntityPayload(
   }
 
   const body: Record<string, unknown> = {};
-  const nullNavDeletes: string[] = [];
+  let nullNavDeletes: string[] | undefined;
   let hasBodyFields = false;
   let hasBatchRefs = false;
-
-  const serializeBindValue = (
-    navName: string,
-    navTarget: string,
-    value: unknown,
-  ): { readonly kind: 'bind'; readonly value: string | BatchRef } | { readonly kind: 'deep'; readonly value: Record<string, unknown> } => {
-    if (isBatchRef(value)) {
-      hasBatchRefs = true;
-      return { kind: 'bind', value };
-    }
-
-    if (isODataIdObject(value)) {
-      return { kind: 'bind', value: value['@odata.id'] };
-    }
-
-    if (isNavBindTuple(value)) {
-      return { kind: 'bind', value: resolveTupleBindingSegment(value, navTarget, index) };
-    }
-
-    if (typeof value === 'string' || typeof value === 'number') {
-      const targetSet = resolveTargetEntitySet(index, containerName, navName, navTarget);
-      if (!targetSet) {
-        throw new Error(
-          `Cannot bind navigation "${navName}" on "${entityTypeName}" using a bare key because target type "${navTarget}" is abstract or has no unique entity set. Pass an explicit [entitySet, key] tuple, BatchRef, or deep-insert object.`,
-        );
-      }
-      return { kind: 'bind', value: formatKeyRefSegment(targetSet, value, navTarget, index) };
-    }
-
-    if (isPlainRecord(value)) {
-      if (isExactCompositeKeyObject(value, navTarget, index)) {
-        const targetSet = resolveTargetEntitySet(index, containerName, navName, navTarget);
-        if (!targetSet) {
-          throw new Error(
-            `Cannot bind navigation "${navName}" on "${entityTypeName}" using a composite key because target type "${navTarget}" is abstract or has no unique entity set. Pass an explicit [entitySet, key] tuple or BatchRef.`,
-          );
-        }
-        return { kind: 'bind', value: formatKeyRefSegment(targetSet, value, navTarget, index) };
-      }
-
-      const targetSet = resolveTargetEntitySet(index, containerName, navName, navTarget);
-      const explicitODataType =
-        typeof value['@odata.type'] === 'string'
-          ? value['@odata.type'].replace(/^#/, '')
-          : undefined;
-      const deepEntityType =
-        explicitODataType && index.getEntityType(explicitODataType)
-          ? explicitODataType
-          : navTarget;
-      const nested = serializeEntityPayload({
-        mode: 'create',
-        entityTypeName: deepEntityType,
-        ...(targetSet !== undefined ? { containerName: targetSet } : {}),
-        data: value,
-        index,
-        dialect,
-      });
-      if (nested.hasBatchRefs) {
-        hasBatchRefs = true;
-      }
-      return { kind: 'deep', value: nested.body };
-    }
-
-    throw new Error(
-      `Unsupported navigation value for "${navName}" on "${entityTypeName}": got ${typeof value}`,
-    );
+  const markBatchRef = (): void => {
+    hasBatchRefs = true;
   };
 
-  for (const [key, rawValue] of Object.entries(data)) {
+  for (const key in data) {
+    const rawValue = data[key];
     if (rawValue === undefined) {
       continue;
     }
@@ -400,7 +419,11 @@ export function serializeEntityPayload(
       if (!navDef.collection) {
         if (rawValue === null) {
           if (mode === 'update' && dialect.nullNavMode === 'delete-ref') {
-            nullNavDeletes.push(key);
+            if (!nullNavDeletes) {
+              nullNavDeletes = [key];
+            } else {
+              nullNavDeletes.push(key);
+            }
           } else {
             body[`${key}@odata.bind`] = null;
             hasBodyFields = true;
@@ -408,7 +431,35 @@ export function serializeEntityPayload(
           continue;
         }
 
-        const serialized = serializeBindValue(key, navDef.target, rawValue);
+        // Fast-path common single navigation bind shapes without allocating { kind, value }
+        if (isBatchRef(rawValue)) {
+          hasBatchRefs = true;
+          body[`${key}@odata.bind`] = rawValue;
+          hasBodyFields = true;
+          continue;
+        }
+        if (typeof rawValue === 'string' || typeof rawValue === 'number') {
+          const targetSet = resolveTargetEntitySet(index, containerName, key, navDef.target);
+          if (!targetSet) {
+            throw new Error(
+              `Cannot bind navigation "${key}" on "${entityTypeName}" using a bare key because target type "${navDef.target}" is abstract or has no unique entity set. Pass an explicit [entitySet, key] tuple, BatchRef, or deep-insert object.`,
+            );
+          }
+          body[`${key}@odata.bind`] = formatKeyRefSegment(targetSet, rawValue, navDef.target, index);
+          hasBodyFields = true;
+          continue;
+        }
+
+        const serialized = serializeBindValue(
+          entityTypeName,
+          containerName,
+          key,
+          navDef.target,
+          rawValue,
+          index,
+          dialect,
+          markBatchRef,
+        );
         if (serialized.kind === 'bind') {
           body[`${key}@odata.bind`] = serialized.value;
         } else {
@@ -431,18 +482,47 @@ export function serializeEntityPayload(
         continue;
       }
 
-      const items = rawValue.map((item) => serializeBindValue(key, navDef.target, item));
-      const hasBind = items.some((i) => i.kind === 'bind');
-      const hasDeep = items.some((i) => i.kind === 'deep');
+      const items = new Array<ReturnType<typeof serializeBindValue>>(rawValue.length);
+      let hasBind = false;
+      let hasDeep = false;
+      for (let i = 0; i < rawValue.length; i++) {
+        const item = serializeBindValue(
+          entityTypeName,
+          containerName,
+          key,
+          navDef.target,
+          rawValue[i],
+          index,
+          dialect,
+          markBatchRef,
+        );
+        items[i] = item;
+        if (item.kind === 'bind') {
+          hasBind = true;
+        } else {
+          hasDeep = true;
+        }
+      }
 
       if (hasBind && !hasDeep) {
-        body[`${key}@odata.bind`] = items.map((i) => i.value);
+        const binds = new Array<string | BatchRef>(items.length);
+        for (let i = 0; i < items.length; i++) {
+          binds[i] = (items[i] as { readonly kind: 'bind'; readonly value: string | BatchRef }).value;
+        }
+        body[`${key}@odata.bind`] = binds;
       } else if (hasDeep && !hasBind) {
-        body[key] = items.map((i) => i.value);
+        const deeps = new Array<Record<string, unknown>>(items.length);
+        for (let i = 0; i < items.length; i++) {
+          deeps[i] = (items[i] as { readonly kind: 'deep'; readonly value: Record<string, unknown> }).value;
+        }
+        body[key] = deeps;
       } else {
-        body[key] = items.map((i) =>
-          i.kind === 'bind' ? { '@odata.id': i.value } : i.value,
-        );
+        const mixed = new Array<unknown>(items.length);
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]!;
+          mixed[i] = item.kind === 'bind' ? { '@odata.id': item.value } : item.value;
+        }
+        body[key] = mixed;
       }
       hasBodyFields = true;
       continue;
@@ -464,7 +544,7 @@ export function serializeEntityPayload(
     body,
     hasBodyFields,
     hasBatchRefs,
-    nullNavDeletes,
+    nullNavDeletes: nullNavDeletes ?? EMPTY_STRING_ARRAY,
   };
 }
 
@@ -489,36 +569,60 @@ export function resolveBatchRefsInPayload(
   body: unknown,
   resolveRef: (ref: BatchRef) => string,
 ): unknown {
+  if (typeof body !== 'object' || body === null) {
+    return body;
+  }
+
   if (isBatchRef(body)) {
     return resolveRef(body);
   }
 
   if (Array.isArray(body)) {
-    let changed = false;
-    const next = body.map((item) => {
-      const resolved = resolveBatchRefsInPayload(item, resolveRef);
-      if (resolved !== item) {
-        changed = true;
+    const len = body.length;
+    let next: unknown[] | undefined;
+    for (let i = 0; i < len; i++) {
+      const item = body[i];
+      const resolved =
+        typeof item === 'object' && item !== null
+          ? resolveBatchRefsInPayload(item, resolveRef)
+          : item;
+      if (next) {
+        next[i] = resolved;
+      } else if (resolved !== item) {
+        next = body.slice(0, i);
+        next.length = len;
+        next[i] = resolved;
       }
-      return resolved;
-    });
-    return changed ? next : body;
+    }
+    return next ?? body;
   }
 
-  if (isPlainRecord(body)) {
-    let changed = false;
-    const next: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(body)) {
-      const resolved = resolveBatchRefsInPayload(val, resolveRef);
-      if (resolved !== val) {
-        changed = true;
+  if (body instanceof Date) {
+    return body;
+  }
+
+  const record = body as Record<string, unknown>;
+  let next: Record<string, unknown> | undefined;
+  for (const key in record) {
+    const val = record[key];
+    const resolved =
+      typeof val === 'object' && val !== null
+        ? resolveBatchRefsInPayload(val, resolveRef)
+        : val;
+    if (next) {
+      next[key] = resolved;
+    } else if (resolved !== val) {
+      next = {};
+      for (const prevKey in record) {
+        if (prevKey === key) {
+          break;
+        }
+        next[prevKey] = record[prevKey];
       }
       next[key] = resolved;
     }
-    return changed ? next : body;
   }
-
-  return body;
+  return next ?? record;
 }
 
 // ============================================================================
@@ -691,14 +795,7 @@ function serializeEntityOperationParam(
         entityTypeName,
         data: rawValue,
         index,
-        dialect: {
-          preset: 'odata-4.01',
-          odataVersion: '4.01',
-          odataMaxVersion: '4.01',
-          batchPathMode: 'service-relative',
-          nullNavMode: 'patch-null',
-          defaultHeaders: {},
-        },
+        dialect: DEFAULT_INLINE_DIALECT,
       });
       if (serialized.hasBatchRefs) {
         onBatchRef();
@@ -733,7 +830,8 @@ export function serializeActionBody(
     hasBatchRefs = true;
   };
 
-  for (const [paramName, paramType] of Object.entries(opDef.parameters)) {
+  for (const paramName in opDef.parameters) {
+    const paramType = opDef.parameters[paramName]!;
     const rawValue = params[paramName];
     if (rawValue === undefined) {
       continue;
@@ -788,7 +886,8 @@ export function serializeFunctionCallSegment(
   const argParts: string[] = [];
   const aliasParts: string[] = [];
 
-  for (const [paramName, paramType] of Object.entries(opDef.parameters)) {
+  for (const paramName in opDef.parameters) {
+    const paramType = opDef.parameters[paramName]!;
     const rawValue = params[paramName];
     if (rawValue === undefined) {
       continue;

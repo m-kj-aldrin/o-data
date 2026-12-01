@@ -1,6 +1,8 @@
 import type { RuntimeNavigationDef, TypeRef } from '../schema/types.js';
 import {
   matchesAnyPattern,
+  matchesEitherPattern,
+  matchesPattern,
   normalizeExcludeFilters,
   normalizeMaskRules,
   setOwnProperty,
@@ -22,16 +24,25 @@ function filterPropertiesMap(
   excludes: NormalizedExcludeFilters,
   excludedEnums: ReadonlySet<string>,
   excludedComplexTypes: ReadonlySet<string>,
-): Record<string, TypeRef> {
+): Readonly<Record<string, TypeRef>> {
+  const hasPropPatterns = excludes.properties.length > 0;
+  const hasExcludedEnums = excludedEnums.size > 0;
+  const hasExcludedComplex = excludedComplexTypes.size > 0;
+  if (!hasPropPatterns && !hasExcludedEnums && !hasExcludedComplex) {
+    return properties;
+  }
+
+  const propPatterns = excludes.properties;
   const result: Record<string, TypeRef> = {};
-  for (const [propName, ref] of Object.entries(properties)) {
-    if (matchesAnyPattern(excludes.properties, propName)) {
+  for (const propName in properties) {
+    const ref = properties[propName]!;
+    if (hasPropPatterns && matchesPattern(propPatterns, propName)) {
       continue;
     }
-    if (ref.kind === 'enum' && excludedEnums.has(ref.target)) {
+    if (hasExcludedEnums && ref.kind === 'enum' && excludedEnums.has(ref.target)) {
       continue;
     }
-    if (ref.kind === 'complex' && excludedComplexTypes.has(ref.target)) {
+    if (hasExcludedComplex && ref.kind === 'complex' && excludedComplexTypes.has(ref.target)) {
       continue;
     }
     setOwnProperty(result, propName, ref);
@@ -42,13 +53,17 @@ function filterPropertiesMap(
 function filterNavigationsMap(
   navigations: Readonly<Record<string, RuntimeNavigationDef>>,
   excludes: NormalizedExcludeFilters,
-): Record<string, RuntimeNavigationDef> {
+): Readonly<Record<string, RuntimeNavigationDef>> {
+  const navPatterns = excludes.navigations;
+  if (navPatterns.length === 0) {
+    return navigations;
+  }
   const result: Record<string, RuntimeNavigationDef> = {};
-  for (const [navName, nav] of Object.entries(navigations)) {
-    if (matchesAnyPattern(excludes.navigations, navName)) {
+  for (const navName in navigations) {
+    if (matchesPattern(navPatterns, navName)) {
       continue;
     }
-    setOwnProperty(result, navName, nav);
+    setOwnProperty(result, navName, navigations[navName]!);
   }
   return result;
 }
@@ -72,25 +87,6 @@ function addBaseChain(
     }
     curr = def.baseType;
   }
-}
-
-function isAncestorOfIncluded(
-  candidateFqn: string,
-  includedEntityTypes: ReadonlySet<string>,
-  allEntities: Readonly<Record<string, CsdlEntityTypeDef>>,
-): boolean {
-  for (const incFqn of includedEntityTypes) {
-    const visited = new Set<string>([incFqn]);
-    let curr = allEntities[incFqn]?.baseType;
-    while (curr && !visited.has(curr)) {
-      if (curr === candidateFqn) {
-        return true;
-      }
-      visited.add(curr);
-      curr = allEntities[curr]?.baseType;
-    }
-  }
-  return false;
 }
 
 function collectOperationRefs(op: CsdlOperationDef): readonly TypeRef[] {
@@ -121,59 +117,89 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
   // 1. Exclude enums & complex types independently
   const excludedEnums = new Set<string>();
   const filteredEnums: Record<string, CsdlEnumDef> = {};
-  for (const [fqn, enumDef] of Object.entries(model.enums)) {
-    if (matchesAnyPattern(excludes.enums, enumDef.name, enumDef.fqn)) {
+  const hasEnumExcludes = excludes.enums.length > 0;
+  for (const fqn in model.enums) {
+    const enumDef = model.enums[fqn]!;
+    if (hasEnumExcludes && matchesEitherPattern(excludes.enums, enumDef.name, enumDef.fqn)) {
       excludedEnums.add(fqn);
     } else {
       filteredEnums[fqn] = enumDef;
     }
   }
 
+  // Pass A: identify excluded complex types before filtering complex type properties once
   const excludedComplexTypes = new Set<string>();
-  const rawFilteredComplexTypes: Record<string, CsdlComplexTypeDef> = {};
-  const droppedComplexTypes: Record<string, CsdlComplexTypeDef> = {};
-  for (const [fqn, ct] of Object.entries(model.complexTypes)) {
-    const filteredCt: CsdlComplexTypeDef = {
-      ...ct,
-      properties: filterPropertiesMap(ct.properties, excludes, excludedEnums, excludedComplexTypes),
-      navigations: filterNavigationsMap(ct.navigations, excludes),
-    };
-    if (matchesAnyPattern(excludes.complexTypes, ct.name, ct.fqn)) {
-      excludedComplexTypes.add(fqn);
-      droppedComplexTypes[fqn] = filteredCt;
-    } else {
-      rawFilteredComplexTypes[fqn] = filteredCt;
+  const hasComplexExcludes = excludes.complexTypes.length > 0;
+  if (hasComplexExcludes) {
+    for (const fqn in model.complexTypes) {
+      const ct = model.complexTypes[fqn]!;
+      if (matchesEitherPattern(excludes.complexTypes, ct.name, ct.fqn)) {
+        excludedComplexTypes.add(fqn);
+      }
     }
   }
 
-  // Second pass over surviving complex types in case a property references an excluded complex type defined later.
+  const needPropOrNavFilter =
+    excludes.properties.length > 0 ||
+    excludes.navigations.length > 0 ||
+    excludedEnums.size > 0 ||
+    excludedComplexTypes.size > 0;
+
+  // Pass B: filter surviving complex types once, and only filter dropped complex ancestors of surviving complex types
   const filteredComplexTypes: Record<string, CsdlComplexTypeDef> = {};
-  for (const [fqn, ct] of Object.entries(rawFilteredComplexTypes)) {
-    filteredComplexTypes[fqn] = {
-      ...ct,
-      properties: filterPropertiesMap(ct.properties, excludes, excludedEnums, excludedComplexTypes),
-    };
-  }
-  for (const [fqn, ct] of Object.entries(droppedComplexTypes)) {
-    droppedComplexTypes[fqn] = {
-      ...ct,
-      properties: filterPropertiesMap(ct.properties, excludes, excludedEnums, excludedComplexTypes),
-    };
+  const droppedComplexTypes: Record<string, CsdlComplexTypeDef> = {};
+  for (const fqn in model.complexTypes) {
+    const ct = model.complexTypes[fqn]!;
+    if (excludedComplexTypes.has(fqn)) {
+      droppedComplexTypes[fqn] = ct;
+    } else if (needPropOrNavFilter) {
+      filteredComplexTypes[fqn] = {
+        ...ct,
+        properties: filterPropertiesMap(ct.properties, excludes, excludedEnums, excludedComplexTypes),
+        navigations: filterNavigationsMap(ct.navigations, excludes),
+      };
+    } else {
+      filteredComplexTypes[fqn] = ct;
+    }
   }
 
-  // Filter entity type properties & navigations (never hardcoding `_`-prefix skipping).
-  const propertyFilteredEntities: Record<string, CsdlEntityTypeDef> = {};
-  for (const [fqn, et] of Object.entries(model.entityTypes)) {
-    propertyFilteredEntities[fqn] = {
-      ...et,
-      properties: filterPropertiesMap(et.properties, excludes, excludedEnums, excludedComplexTypes),
-      navigations: filterNavigationsMap(et.navigations, excludes),
-    };
+  if (needPropOrNavFilter && excludedComplexTypes.size > 0) {
+    const filteredDroppedComplex = new Set<string>();
+    for (const fqn in filteredComplexTypes) {
+      let curr = filteredComplexTypes[fqn]!.baseType;
+      const visited = new Set<string>([fqn]);
+      while (curr && !visited.has(curr)) {
+        visited.add(curr);
+        if (filteredComplexTypes[curr]) {
+          curr = filteredComplexTypes[curr]!.baseType;
+          continue;
+        }
+        const droppedCt = droppedComplexTypes[curr];
+        if (!droppedCt) {
+          break;
+        }
+        if (!filteredDroppedComplex.has(curr)) {
+          filteredDroppedComplex.add(curr);
+          droppedComplexTypes[curr] = {
+            ...droppedCt,
+            properties: filterPropertiesMap(
+              droppedCt.properties,
+              excludes,
+              excludedEnums,
+              excludedComplexTypes,
+            ),
+            navigations: filterNavigationsMap(droppedCt.navigations, excludes),
+          };
+        }
+        curr = droppedCt.baseType;
+      }
+    }
   }
 
   // Index sets & singletons per EntityType FQN (preserving multiple sets per entity type).
   const entityTypeToSets = new Map<string, string[]>();
-  for (const [setName, setDef] of Object.entries(model.entitySets)) {
+  for (const setName in model.entitySets) {
+    const setDef = model.entitySets[setName]!;
     const list = entityTypeToSets.get(setDef.entityType);
     if (list) {
       list.push(setName);
@@ -183,7 +209,8 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
   }
 
   const entityTypeToSingletons = new Map<string, string[]>();
-  for (const [singletonName, singletonDef] of Object.entries(model.singletons)) {
+  for (const singletonName in model.singletons) {
+    const singletonDef = model.singletons[singletonName]!;
     const list = entityTypeToSingletons.get(singletonDef.entityType);
     if (list) {
       list.push(singletonName);
@@ -192,21 +219,36 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     }
   }
 
+  const hasEntityExcludes = excludes.entities.length > 0;
+  const hasEntityMasks = mask.entities.length > 0;
+  const allowedEntityCache = new Map<string, boolean>();
+
   const isEntityTypeAllowed = (fqn: string): boolean => {
-    const et = propertyFilteredEntities[fqn];
+    const cached = allowedEntityCache.get(fqn);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const et = model.entityTypes[fqn];
     if (!et) {
+      allowedEntityCache.set(fqn, false);
       return false;
     }
-    if (matchesAnyPattern(excludes.entities, et.name, et.fqn)) {
+    if (hasEntityExcludes && matchesEitherPattern(excludes.entities, et.name, et.fqn)) {
+      allowedEntityCache.set(fqn, false);
       return false;
     }
-    if (matchesAnyPattern(mask.entities, et.name, et.fqn)) {
-      return false;
+    if (hasEntityMasks) {
+      if (matchesEitherPattern(mask.entities, et.name, et.fqn)) {
+        allowedEntityCache.set(fqn, false);
+        return false;
+      }
+      const sets = entityTypeToSets.get(fqn);
+      if (sets && sets.length > 0 && sets.every((s) => matchesPattern(mask.entities, s))) {
+        allowedEntityCache.set(fqn, false);
+        return false;
+      }
     }
-    const sets = entityTypeToSets.get(fqn);
-    if (sets && sets.length > 0 && sets.every((s) => matchesAnyPattern(mask.entities, s))) {
-      return false;
-    }
+    allowedEntityCache.set(fqn, true);
     return true;
   };
 
@@ -215,10 +257,10 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     if (!setDef) {
       return false;
     }
-    if (matchesAnyPattern(excludes.entities, setName)) {
+    if (hasEntityExcludes && matchesPattern(excludes.entities, setName)) {
       return false;
     }
-    if (matchesAnyPattern(mask.entities, setName)) {
+    if (hasEntityMasks && matchesPattern(mask.entities, setName)) {
       return false;
     }
     return isEntityTypeAllowed(setDef.entityType);
@@ -229,10 +271,10 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     if (!singletonDef) {
       return false;
     }
-    if (matchesAnyPattern(excludes.entities, singletonName)) {
+    if (hasEntityExcludes && matchesPattern(excludes.entities, singletonName)) {
       return false;
     }
-    if (matchesAnyPattern(mask.entities, singletonName)) {
+    if (hasEntityMasks && matchesPattern(mask.entities, singletonName)) {
       return false;
     }
     return isEntityTypeAllowed(singletonDef.entityType);
@@ -277,32 +319,32 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
   const includedEntityTypes = new Set<string>();
 
   if (effectiveWantedEntities === 'ALL') {
-    for (const setName of Object.keys(model.entitySets)) {
+    for (const setName in model.entitySets) {
       if (isEntitySetAllowed(setName)) {
         includedEntitySets.add(setName);
         includedEntityTypes.add(model.entitySets[setName]!.entityType);
       }
     }
-    for (const singletonName of Object.keys(model.singletons)) {
+    for (const singletonName in model.singletons) {
       if (isSingletonAllowed(singletonName)) {
         includedSingletons.add(singletonName);
         includedEntityTypes.add(model.singletons[singletonName]!.entityType);
       }
     }
-    for (const fqn of Object.keys(propertyFilteredEntities)) {
+    for (const fqn in model.entityTypes) {
       if (isEntityTypeAllowed(fqn)) {
         includedEntityTypes.add(fqn);
       }
     }
   } else {
     const wantedSet = new Set(effectiveWantedEntities);
-    for (const setName of Object.keys(model.entitySets)) {
-      if (wantedSet.has(setName) && isEntitySetAllowed(setName)) {
+    for (const setName of wantedSet) {
+      if (Object.hasOwn(model.entitySets, setName) && isEntitySetAllowed(setName)) {
         includedEntitySets.add(setName);
         includedEntityTypes.add(model.entitySets[setName]!.entityType);
       }
     }
-    for (const singletonName of Object.keys(model.singletons)) {
+    for (const singletonName in model.singletons) {
       const singletonDef = model.singletons[singletonName]!;
       if (
         (wantedSet.has(singletonName) || includedEntityTypes.has(singletonDef.entityType)) &&
@@ -316,12 +358,13 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
 
   // Walk baseType ancestor chains for all discovered entities (without introducing extra entity sets).
   for (const fqn of Array.from(includedEntityTypes)) {
-    addBaseChain(fqn, propertyFilteredEntities, isEntityTypeAllowed, includedEntityTypes);
+    addBaseChain(fqn, model.entityTypes, isEntityTypeAllowed, includedEntityTypes);
   }
 
   // 4. Unbound operation import reverse maps for name matching
   const actionImportNamesByTarget = new Map<string, string[]>();
-  for (const [impName, targetFqn] of Object.entries(model.actionImports)) {
+  for (const impName in model.actionImports) {
+    const targetFqn = model.actionImports[impName]!;
     const list = actionImportNamesByTarget.get(targetFqn);
     if (list) {
       list.push(impName);
@@ -331,7 +374,8 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
   }
 
   const functionImportNamesByTarget = new Map<string, string[]>();
-  for (const [impName, targetFqn] of Object.entries(model.functionImports)) {
+  for (const impName in model.functionImports) {
+    const targetFqn = model.functionImports[impName]!;
     const list = functionImportNamesByTarget.get(targetFqn);
     if (list) {
       list.push(impName);
@@ -352,20 +396,39 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
       return;
     }
     const wantedSet = new Set(wantedList);
-    for (const op of ops) {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
       if (op.isBound) {
         continue;
       }
-      const importNames = importNamesByTarget.get(op.fqn) ?? [];
-      const candidates = [op.name, op.fqn, ...importNames];
-      if (!candidates.some((c) => wantedSet.has(c))) {
+      const importNames = importNamesByTarget.get(op.fqn);
+      let matchedWanted = wantedSet.has(op.name) || wantedSet.has(op.fqn);
+      if (!matchedWanted && importNames) {
+        for (let k = 0; k < importNames.length; k++) {
+          if (wantedSet.has(importNames[k]!)) {
+            matchedWanted = true;
+            break;
+          }
+        }
+      }
+      if (!matchedWanted) {
         continue;
       }
-      if (matchesAnyPattern(excludePatterns, ...candidates)) {
-        continue;
+      if (excludePatterns.length > 0) {
+        if (matchesEitherPattern(excludePatterns, op.name, op.fqn)) {
+          continue;
+        }
+        if (importNames && matchesAnyPattern(excludePatterns, ...importNames)) {
+          continue;
+        }
       }
-      if (matchesAnyPattern(maskPatterns, ...candidates)) {
-        continue;
+      if (maskPatterns.length > 0) {
+        if (matchesEitherPattern(maskPatterns, op.name, op.fqn)) {
+          continue;
+        }
+        if (importNames && matchesAnyPattern(maskPatterns, ...importNames)) {
+          continue;
+        }
       }
       const refs = collectOperationRefs(op);
       const allRefsAllowed = refs.every((ref) => {
@@ -383,11 +446,12 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
       if (!allRefsAllowed) {
         continue;
       }
-      for (const ref of refs) {
+      for (let r = 0; r < refs.length; r++) {
+        const ref = refs[r]!;
         if (ref.kind === 'entity') {
           addBaseChain(
             ref.target,
-            propertyFilteredEntities,
+            model.entityTypes,
             isEntityTypeAllowed,
             includedEntityTypes,
           );
@@ -417,7 +481,7 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
 
     for (const setName of Array.from(includedEntitySets)) {
       const setDef = model.entitySets[setName]!;
-      const et = propertyFilteredEntities[setDef.entityType];
+      const et = model.entityTypes[setDef.entityType];
       if (!allowed.has(setName) && !allowed.has(setDef.entityType) && (!et || !allowed.has(et.name))) {
         includedEntitySets.delete(setName);
       }
@@ -425,7 +489,7 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
 
     for (const singletonName of Array.from(includedSingletons)) {
       const singletonDef = model.singletons[singletonName]!;
-      const et = propertyFilteredEntities[singletonDef.entityType];
+      const et = model.entityTypes[singletonDef.entityType];
       if (
         !allowed.has(singletonName) &&
         !allowed.has(singletonDef.entityType) &&
@@ -435,17 +499,26 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
       }
     }
 
+    const survivingSetTypes = new Set<string>();
+    for (const setName of includedEntitySets) {
+      const setDef = model.entitySets[setName];
+      if (setDef) {
+        survivingSetTypes.add(setDef.entityType);
+      }
+    }
+    const survivingSingletonTypes = new Set<string>();
+    for (const sName of includedSingletons) {
+      const sDef = model.singletons[sName];
+      if (sDef) {
+        survivingSingletonTypes.add(sDef.entityType);
+      }
+    }
+
     for (const fqn of Array.from(includedEntityTypes)) {
-      const et = propertyFilteredEntities[fqn];
-      const hasSurvivingSet = Array.from(includedEntitySets).some(
-        (setName) => model.entitySets[setName]?.entityType === fqn,
-      );
-      const hasSurvivingSingleton = Array.from(includedSingletons).some(
-        (sName) => model.singletons[sName]?.entityType === fqn,
-      );
+      const et = model.entityTypes[fqn];
       if (
-        !hasSurvivingSet &&
-        !hasSurvivingSingleton &&
+        !survivingSetTypes.has(fqn) &&
+        !survivingSingletonTypes.has(fqn) &&
         !allowed.has(fqn) &&
         (!et || !allowed.has(et.name))
       ) {
@@ -454,31 +527,57 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     }
   }
 
-  // Helper returning candidate identifiers (short name, FQN, set names, singleton names) for masks.
+  // Precompute all strict ancestors of includedEntityTypes in O(included * depth)
+  const includedAncestors = new Set<string>();
+  for (const incFqn of includedEntityTypes) {
+    const visited = new Set<string>([incFqn]);
+    let curr = model.entityTypes[incFqn]?.baseType;
+    while (curr && !visited.has(curr)) {
+      visited.add(curr);
+      if (!includedEntityTypes.has(curr)) {
+        includedAncestors.add(curr);
+      }
+      curr = model.entityTypes[curr]?.baseType;
+    }
+  }
+
+  // Memoized candidate identifier lookup (short name, FQN, set names, singleton names) for masks.
+  const candidateKeysCache = new Map<string, readonly string[]>();
   const getEntityCandidateKeys = (entityFqn: string): readonly string[] => {
+    const cached = candidateKeysCache.get(entityFqn);
+    if (cached !== undefined) {
+      return cached;
+    }
     const keys = new Set<string>();
-    const et = propertyFilteredEntities[entityFqn];
+    const et = model.entityTypes[entityFqn];
     if (et) {
       keys.add(et.name);
     }
     keys.add(entityFqn);
-    const allSets = entityTypeToSets.get(entityFqn) ?? [];
-    const survivingSets = allSets.filter((s) => includedEntitySets.has(s));
-    for (const s of survivingSets.length > 0 ? survivingSets : allSets) {
-      keys.add(s);
+    const allSets = entityTypeToSets.get(entityFqn);
+    if (allSets) {
+      const survivingSets = allSets.filter((s) => includedEntitySets.has(s));
+      const chosen = survivingSets.length > 0 ? survivingSets : allSets;
+      for (let i = 0; i < chosen.length; i++) {
+        keys.add(chosen[i]!);
+      }
     }
-    const allSingletons = entityTypeToSingletons.get(entityFqn) ?? [];
-    const survivingSingletons = allSingletons.filter((s) => includedSingletons.has(s));
-    for (const s of survivingSingletons.length > 0 ? survivingSingletons : allSingletons) {
-      keys.add(s);
+    const allSingletons = entityTypeToSingletons.get(entityFqn);
+    if (allSingletons) {
+      const survivingSingletons = allSingletons.filter((s) => includedSingletons.has(s));
+      const chosen = survivingSingletons.length > 0 ? survivingSingletons : allSingletons;
+      for (let i = 0; i < chosen.length; i++) {
+        keys.add(chosen[i]!);
+      }
     }
-    return Array.from(keys);
+    const arr = Array.from(keys);
+    candidateKeysCache.set(entityFqn, arr);
+    return arr;
   };
 
   // 6. Filter operations (bound & unbound) with excludes, selectionMode: 'only', and masks
   const filterOperations = (
     ops: readonly CsdlOperationDef[],
-    kind: 'action' | 'function',
     wantedUnbound: readonly string[] | 'ALL',
     onlyBound: readonly string[] | undefined,
     onlyUnbound: readonly string[] | undefined,
@@ -497,81 +596,132 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     const wantedUnboundSet = Array.isArray(wantedUnbound) ? new Set(wantedUnbound) : undefined;
     const onlyBoundSet = selectionMode === 'only' && onlyBound !== undefined ? new Set(onlyBound) : undefined;
     const onlyUnboundSet = selectionMode === 'only' && onlyUnbound !== undefined ? new Set(onlyUnbound) : undefined;
+    const hasExcludes = excludePatterns.length > 0;
+    const hasUnboundMasks = unboundMaskPatterns.length > 0;
+    const hasPerEntityMasks = boundMaskByEntity.size > 0 || onlyBoundByEntity.size > 0;
+    const allowAllWantedUnbound = wantedUnbound === 'ALL' && !onlyUnboundSet && !hasExcludes && !hasUnboundMasks;
 
-    for (const op of ops) {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
       if (!op.isBound) {
-        const importNames = importNamesByTarget.get(op.fqn) ?? [];
-        const candidates = [op.name, op.fqn, ...importNames];
-
-        if (matchesAnyPattern(excludePatterns, ...candidates)) {
+        if (allowAllWantedUnbound) {
+          surviving.push(op);
           continue;
         }
-        if (wantedUnboundSet && !candidates.some((c) => wantedUnboundSet.has(c))) {
-          continue;
+        const importNames = importNamesByTarget.get(op.fqn);
+        if (wantedUnboundSet) {
+          let matched = wantedUnboundSet.has(op.name) || wantedUnboundSet.has(op.fqn);
+          if (!matched && importNames) {
+            for (let k = 0; k < importNames.length; k++) {
+              if (wantedUnboundSet.has(importNames[k]!)) {
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (!matched) {
+            continue;
+          }
         }
-        if (onlyUnboundSet && !candidates.some((c) => onlyUnboundSet.has(c))) {
-          continue;
+        if (onlyUnboundSet) {
+          let matched = onlyUnboundSet.has(op.name) || onlyUnboundSet.has(op.fqn);
+          if (!matched && importNames) {
+            for (let k = 0; k < importNames.length; k++) {
+              if (onlyUnboundSet.has(importNames[k]!)) {
+                matched = true;
+                break;
+              }
+            }
+          }
+          if (!matched) {
+            continue;
+          }
         }
-        if (matchesAnyPattern(unboundMaskPatterns, ...candidates)) {
-          continue;
+        if (hasExcludes) {
+          if (matchesEitherPattern(excludePatterns, op.name, op.fqn)) {
+            continue;
+          }
+          if (importNames && matchesAnyPattern(excludePatterns, ...importNames)) {
+            continue;
+          }
+        }
+        if (hasUnboundMasks) {
+          if (matchesEitherPattern(unboundMaskPatterns, op.name, op.fqn)) {
+            continue;
+          }
+          if (importNames && matchesAnyPattern(unboundMaskPatterns, ...importNames)) {
+            continue;
+          }
         }
         surviving.push(op);
         continue;
       }
 
       // Bound operation
-      if (matchesAnyPattern(excludePatterns, op.name, op.fqn)) {
+      const bindingEntity = op.bindingEntityType;
+      if (!bindingEntity) {
+        continue;
+      }
+      const isIncluded = includedEntityTypes.has(bindingEntity);
+      const isAnc = !isIncluded && includedAncestors.has(bindingEntity);
+      if (!isIncluded && !isAnc) {
+        continue;
+      }
+
+      if (hasExcludes && matchesEitherPattern(excludePatterns, op.name, op.fqn)) {
         continue;
       }
       if (onlyBoundSet && !onlyBoundSet.has(op.name) && !onlyBoundSet.has(op.fqn)) {
         continue;
       }
-      if (!op.bindingEntityType) {
-        continue;
+
+      if (hasPerEntityMasks) {
+        const candidateKeys = getEntityCandidateKeys(bindingEntity);
+
+        // Per-entity allowlist (`onlyBoundActionsByEntity` / `onlyBoundFunctionsByEntity`)
+        if (onlyBoundByEntity.size > 0) {
+          let hasOnlyRule = false;
+          let matchedOnlyRule = false;
+          for (let k = 0; k < candidateKeys.length; k++) {
+            const allowedPatterns = onlyBoundByEntity.get(candidateKeys[k]!);
+            if (!allowedPatterns) {
+              continue;
+            }
+            hasOnlyRule = true;
+            if (matchesEitherPattern(allowedPatterns, op.name, op.fqn)) {
+              matchedOnlyRule = true;
+              break;
+            }
+          }
+          if (hasOnlyRule && !matchedOnlyRule) {
+            continue;
+          }
+        }
+
+        // Negative per-entity mask (`boundActionsByEntity` / `boundFunctionsByEntity`) wins over all allowlists
+        if (boundMaskByEntity.size > 0) {
+          let isMasked = false;
+          for (let k = 0; k < candidateKeys.length; k++) {
+            const rule = boundMaskByEntity.get(candidateKeys[k]!);
+            if (!rule) {
+              continue;
+            }
+            if (rule.all || matchesEitherPattern(rule.patterns, op.name, op.fqn)) {
+              isMasked = true;
+              break;
+            }
+          }
+          if (isMasked) {
+            continue;
+          }
+        }
       }
 
-      const candidateKeys = getEntityCandidateKeys(op.bindingEntityType);
-
-      // Per-entity allowlist (`onlyBoundActionsByEntity` / `onlyBoundFunctionsByEntity`)
-      let hasOnlyRule = false;
-      let matchedOnlyRule = false;
-      for (const key of candidateKeys) {
-        const allowedPatterns = onlyBoundByEntity.get(key);
-        if (!allowedPatterns) {
-          continue;
-        }
-        hasOnlyRule = true;
-        if (matchesAnyPattern(allowedPatterns, op.name, op.fqn)) {
-          matchedOnlyRule = true;
-          break;
-        }
-      }
-      if (hasOnlyRule && !matchedOnlyRule) {
-        continue;
-      }
-
-      // Negative per-entity mask (`boundActionsByEntity` / `boundFunctionsByEntity`) wins over all allowlists
-      let isMasked = false;
-      for (const key of candidateKeys) {
-        const rule = boundMaskByEntity.get(key);
-        if (!rule) {
-          continue;
-        }
-        if (rule.all || matchesAnyPattern(rule.patterns, op.name, op.fqn)) {
-          isMasked = true;
-          break;
-        }
-      }
-      if (isMasked) {
-        continue;
-      }
-
-      if (includedEntityTypes.has(op.bindingEntityType)) {
+      if (isIncluded) {
         surviving.push(op);
-      } else if (isAncestorOfIncluded(op.bindingEntityType, includedEntityTypes, propertyFilteredEntities)) {
+      } else {
         ancestorOps.push(op);
       }
-      void kind;
     }
 
     return { surviving, ancestorOps };
@@ -579,7 +729,6 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
 
   const actionResult = filterOperations(
     model.actions,
-    'action',
     effectiveWantedUnboundActions,
     config.onlyBoundActions,
     config.onlyUnboundActions,
@@ -592,7 +741,6 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
 
   const functionResult = filterOperations(
     model.functions,
-    'function',
     effectiveWantedUnboundFunctions,
     config.onlyBoundFunctions,
     config.onlyUnboundFunctions,
@@ -603,12 +751,26 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     functionImportNamesByTarget,
   );
 
-  // 7. Build surviving collections + droppedAncestors for Pass 3 inheritance closure
+  // 7. Filter properties/navigations ONLY for surviving entity types and actual dropped ancestors
   const entityTypes: Record<string, CsdlEntityTypeDef> = {};
   const droppedEntityTypes: Record<string, CsdlEntityTypeDef> = {};
-  for (const [fqn, et] of Object.entries(propertyFilteredEntities)) {
+
+  for (const fqn in model.entityTypes) {
+    const et = model.entityTypes[fqn]!;
     if (includedEntityTypes.has(fqn)) {
-      entityTypes[fqn] = et;
+      entityTypes[fqn] = needPropOrNavFilter
+        ? {
+            ...et,
+            properties: filterPropertiesMap(et.properties, excludes, excludedEnums, excludedComplexTypes),
+            navigations: filterNavigationsMap(et.navigations, excludes),
+          }
+        : et;
+    } else if (needPropOrNavFilter && includedAncestors.has(fqn)) {
+      droppedEntityTypes[fqn] = {
+        ...et,
+        properties: filterPropertiesMap(et.properties, excludes, excludedEnums, excludedComplexTypes),
+        navigations: filterNavigationsMap(et.navigations, excludes),
+      };
     } else {
       droppedEntityTypes[fqn] = et;
     }
@@ -640,7 +802,8 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     maskPatterns: readonly RegExp[],
   ): Record<string, string> => {
     const survivingByFqn = new Map<string, CsdlOperationDef>();
-    for (const op of survivingOps) {
+    for (let i = 0; i < survivingOps.length; i++) {
+      const op = survivingOps[i]!;
       if (!op.isBound) {
         survivingByFqn.set(op.fqn, op);
       }
@@ -649,22 +812,22 @@ export function filterCsdlModel(model: CsdlModel, config: ParserConfig): CsdlMod
     const onlySet = selectionMode === 'only' && onlyList !== undefined ? new Set(onlyList) : undefined;
 
     const out: Record<string, string> = {};
-    for (const [impName, targetFqn] of Object.entries(imports)) {
+    for (const impName in imports) {
+      const targetFqn = imports[impName]!;
       const op = survivingByFqn.get(targetFqn);
       if (!op) {
         continue;
       }
-      const candidates = [impName, op.name, op.fqn];
-      if (matchesAnyPattern(excludePatterns, ...candidates)) {
+      if (excludePatterns.length > 0 && matchesAnyPattern(excludePatterns, impName, op.name, op.fqn)) {
         continue;
       }
-      if (wantedSet && !candidates.some((c) => wantedSet.has(c))) {
+      if (wantedSet && !wantedSet.has(impName) && !wantedSet.has(op.name) && !wantedSet.has(op.fqn)) {
         continue;
       }
-      if (onlySet && !candidates.some((c) => onlySet.has(c))) {
+      if (onlySet && !onlySet.has(impName) && !onlySet.has(op.name) && !onlySet.has(op.fqn)) {
         continue;
       }
-      if (matchesAnyPattern(maskPatterns, ...candidates)) {
+      if (maskPatterns.length > 0 && matchesAnyPattern(maskPatterns, impName, op.name, op.fqn)) {
         continue;
       }
       out[impName] = targetFqn;

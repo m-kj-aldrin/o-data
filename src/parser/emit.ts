@@ -48,12 +48,71 @@ function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function getSortedKeys(record: Readonly<Record<string, unknown>>): string[] {
+  const keys = Object.keys(record);
+  const len = keys.length;
+  if (len <= 1) {
+    return keys;
+  }
+  for (let i = 1; i < len; i++) {
+    if (keys[i - 1]! > keys[i]!) {
+      return keys.sort(compareAscii);
+    }
+  }
+  return keys;
+}
+
+function quoteString(value: string): string {
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const ch = value.charCodeAt(i);
+    if (ch < 32 || ch === 34 || ch === 92 || ch >= 0xd800) {
+      return JSON.stringify(value);
+    }
+  }
+  return `"${value}"`;
+}
+
+function isSimpleIdentifier(name: string): boolean {
+  const len = name.length;
+  if (len === 0) {
+    return false;
+  }
+  const c0 = name.charCodeAt(0);
+  if (
+    !(
+      (c0 >= 65 && c0 <= 90) ||
+      (c0 >= 97 && c0 <= 122) ||
+      c0 === 95 ||
+      c0 === 36
+    )
+  ) {
+    return false;
+  }
+  for (let i = 1; i < len; i++) {
+    const c = name.charCodeAt(i);
+    if (
+      !(
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95 ||
+        c === 36
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sanitizeIdentifierPart(raw: string, fallback = 'Item'): string {
   const cleaned = raw.replace(/[^A-Za-z0-9_$]+/g, '_').replace(/^_+|_+$/g, '');
   if (!cleaned) {
     return fallback;
   }
-  return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
+  const c0 = cleaned.charCodeAt(0);
+  return c0 >= 48 && c0 <= 57 ? `_${cleaned}` : cleaned;
 }
 
 function toPascalCaseIdentifier(raw: string, fallback = 'Item'): string {
@@ -65,7 +124,8 @@ function toPascalCaseIdentifier(raw: string, fallback = 'Item'): string {
     return fallback;
   }
   const joined = parts.join('');
-  return /^[0-9]/.test(joined) ? `_${joined}` : joined;
+  const c0 = joined.charCodeAt(0);
+  return c0 >= 48 && c0 <= 57 ? `_${joined}` : joined;
 }
 
 function sanitizeNamespaceSnake(ns: string): string {
@@ -76,18 +136,19 @@ function sanitizeNamespaceSnake(ns: string): string {
   if (!normalized) {
     return 'odata';
   }
-  return /^[0-9]/.test(normalized) ? `_${normalized}` : normalized;
+  const c0 = normalized.charCodeAt(0);
+  return c0 >= 48 && c0 <= 57 ? `_${normalized}` : normalized;
 }
 
 function formatTypeMemberKey(name: string): string {
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+  return isSimpleIdentifier(name) ? name : quoteString(name);
 }
 
 function formatObjectLiteralKey(name: string): string {
   if (name === '__proto__') {
     return '["__proto__"]';
   }
-  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+  return isSimpleIdentifier(name) ? name : quoteString(name);
 }
 
 class IdentifierAllocator {
@@ -170,7 +231,15 @@ function collectFlattenedProperties<
 >(
   startKey: string,
   defs: Readonly<Record<string, TDef>>,
-): Record<string, TypeRef> {
+): Readonly<Record<string, TypeRef>> {
+  const firstDef = defs[startKey];
+  if (!firstDef) {
+    return {};
+  }
+  if (firstDef.baseType === undefined) {
+    return firstDef.properties;
+  }
+
   const chain: TDef[] = [];
   const visited = new Set<string>();
   let curr: string | undefined = startKey;
@@ -185,93 +254,172 @@ function collectFlattenedProperties<
   }
   chain.reverse();
   const out: Record<string, TypeRef> = {};
-  for (const item of chain) {
-    assignOwnProperties(out, item.properties);
+  for (let i = 0; i < chain.length; i++) {
+    assignOwnProperties(out, chain[i]!.properties);
   }
   return out;
 }
 
-function resolveBoundOpsForEntity(
+type BoundOpBucket = Map<string, RuntimeOperationDef[]>;
+
+interface OperationLookupIndex {
+  readonly entityActionsByEntity: Map<string, BoundOpBucket>;
+  readonly collectionActionsByEntity: Map<string, BoundOpBucket>;
+  readonly entityFunctionsByEntity: Map<string, BoundOpBucket>;
+  readonly collectionFunctionsByEntity: Map<string, BoundOpBucket>;
+  readonly unboundActionsByShort: Map<string, RuntimeOperationDef[]>;
+  readonly unboundActionsByQualified: Map<string, RuntimeOperationDef[]>;
+  readonly unboundFunctionsByShort: Map<string, RuntimeOperationDef[]>;
+  readonly unboundFunctionsByQualified: Map<string, RuntimeOperationDef[]>;
+}
+
+function appendOpBucket(
+  byEntity: Map<string, BoundOpBucket>,
   entityKey: string,
+  op: RuntimeOperationDef,
+): void {
+  let bucket = byEntity.get(entityKey);
+  if (!bucket) {
+    bucket = new Map<string, RuntimeOperationDef[]>();
+    byEntity.set(entityKey, bucket);
+  }
+  let list = bucket.get(op.name);
+  if (!list) {
+    list = [];
+    bucket.set(op.name, list);
+  }
+  list.push(op);
+}
+
+function appendUnboundOp(
+  map: Map<string, RuntimeOperationDef[]>,
+  key: string,
+  op: RuntimeOperationDef,
+): void {
+  let list = map.get(key);
+  if (!list) {
+    map.set(key, [op]);
+  } else if (list[list.length - 1] !== op) {
+    list.push(op);
+  }
+}
+
+function buildOperationLookupIndex(
   runtime: RuntimeSchema,
-): {
-  readonly entityActions: ReadonlyMap<string, readonly RuntimeOperationDef[]>;
-  readonly collectionActions: ReadonlyMap<string, readonly RuntimeOperationDef[]>;
-  readonly entityFunctions: ReadonlyMap<string, readonly RuntimeOperationDef[]>;
-  readonly collectionFunctions: ReadonlyMap<string, readonly RuntimeOperationDef[]>;
-} {
-  const index = getSchemaIndex(runtime);
+  index: SchemaIndex,
+): OperationLookupIndex {
+  const entityActionsByEntity = new Map<string, BoundOpBucket>();
+  const collectionActionsByEntity = new Map<string, BoundOpBucket>();
+  const entityFunctionsByEntity = new Map<string, BoundOpBucket>();
+  const collectionFunctionsByEntity = new Map<string, BoundOpBucket>();
+  const unboundActionsByShort = new Map<string, RuntimeOperationDef[]>();
+  const unboundActionsByQualified = new Map<string, RuntimeOperationDef[]>();
+  const unboundFunctionsByShort = new Map<string, RuntimeOperationDef[]>();
+  const unboundFunctionsByQualified = new Map<string, RuntimeOperationDef[]>();
 
-  const collectForKind = (
+  const indexList = (
     ops: readonly RuntimeOperationDef[],
-    isCollection: boolean,
-  ): ReadonlyMap<string, readonly RuntimeOperationDef[]> => {
-    const result = new Map<string, RuntimeOperationDef[]>();
-    const shadowedNames = new Set<string>();
-    const visitedEntities = new Set<string>();
-
-    let currKey: string | undefined = entityKey;
-    while (currKey && !visitedEntities.has(currKey)) {
-      visitedEntities.add(currKey);
-      const seenAtThisLevel = new Set<string>();
-
-      for (const op of ops) {
-        if (!op.isBound || Boolean(op.bindingCollection) !== isCollection || !op.bindingEntityType) {
+    singleMap: Map<string, BoundOpBucket>,
+    collMap: Map<string, BoundOpBucket>,
+    shortMap: Map<string, RuntimeOperationDef[]>,
+    qualMap: Map<string, RuntimeOperationDef[]>,
+  ): void => {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
+      if (op.isBound) {
+        if (!op.bindingEntityType) {
           continue;
         }
-        const resolvedBinding = index.getEntityType(op.bindingEntityType)?.name ?? op.bindingEntityType;
-        if (resolvedBinding !== currKey) {
-          continue;
+        const resolvedBinding =
+          index.getEntityType(op.bindingEntityType)?.name ?? op.bindingEntityType;
+        appendOpBucket(op.bindingCollection ? collMap : singleMap, resolvedBinding, op);
+      } else {
+        appendUnboundOp(shortMap, op.name, op);
+        const opNs = op.namespace ?? runtime.namespace;
+        if (opNs) {
+          appendUnboundOp(qualMap, `${opNs}.${op.name}`, op);
         }
-        if (shadowedNames.has(op.name)) {
-          continue;
+        if (runtime.alias) {
+          appendUnboundOp(qualMap, `${runtime.alias}.${op.name}`, op);
         }
-        seenAtThisLevel.add(op.name);
-        const list = result.get(op.name);
-        if (list) {
-          list.push(op);
-        } else {
-          result.set(op.name, [op]);
-        }
+        appendUnboundOp(qualMap, op.name, op);
       }
-
-      for (const opName of seenAtThisLevel) {
-        shadowedNames.add(opName);
-      }
-
-      const def: RuntimeEntityTypeDef | undefined = runtime.entityTypes[currKey];
-      currKey = def?.baseType
-        ? (index.getEntityType(def.baseType)?.name ?? def.baseType)
-        : undefined;
     }
-
-    return result;
   };
 
+  indexList(
+    runtime.actions,
+    entityActionsByEntity,
+    collectionActionsByEntity,
+    unboundActionsByShort,
+    unboundActionsByQualified,
+  );
+  indexList(
+    runtime.functions,
+    entityFunctionsByEntity,
+    collectionFunctionsByEntity,
+    unboundFunctionsByShort,
+    unboundFunctionsByQualified,
+  );
+
   return {
-    entityActions: collectForKind(runtime.actions, false),
-    collectionActions: collectForKind(runtime.actions, true),
-    entityFunctions: collectForKind(runtime.functions, false),
-    collectionFunctions: collectForKind(runtime.functions, true),
+    entityActionsByEntity,
+    collectionActionsByEntity,
+    entityFunctionsByEntity,
+    collectionFunctionsByEntity,
+    unboundActionsByShort,
+    unboundActionsByQualified,
+    unboundFunctionsByShort,
+    unboundFunctionsByQualified,
   };
 }
 
-function matchesImportTarget(
-  op: RuntimeOperationDef,
-  importTarget: string,
+function collectBoundOpsAlongChain(
+  entityKey: string,
   runtime: RuntimeSchema,
-): boolean {
-  if (!importTarget.includes('.')) {
-    return op.name === importTarget;
+  index: SchemaIndex,
+  byEntity: ReadonlyMap<string, BoundOpBucket>,
+): ReadonlyMap<string, readonly RuntimeOperationDef[]> {
+  const result = new Map<string, readonly RuntimeOperationDef[]>();
+  if (byEntity.size === 0) {
+    return result;
   }
-  const opNs = op.namespace ?? runtime.namespace;
-  if (opNs && `${opNs}.${op.name}` === importTarget) {
-    return true;
+
+  const def0 = runtime.entityTypes[entityKey];
+  if (def0 && def0.baseType === undefined) {
+    const bucket = byEntity.get(entityKey);
+    if (!bucket) {
+      return result;
+    }
+    for (const [opName, list] of bucket.entries()) {
+      result.set(opName, list);
+    }
+    return result;
   }
-  if (runtime.alias && `${runtime.alias}.${op.name}` === importTarget) {
-    return true;
+
+  const shadowedNames = new Set<string>();
+  const visitedEntities = new Set<string>();
+  let currKey: string | undefined = entityKey;
+
+  while (currKey && !visitedEntities.has(currKey)) {
+    visitedEntities.add(currKey);
+    const bucket = byEntity.get(currKey);
+    if (bucket) {
+      for (const [opName, list] of bucket.entries()) {
+        if (!shadowedNames.has(opName)) {
+          result.set(opName, list);
+          shadowedNames.add(opName);
+        }
+      }
+    }
+
+    const def: RuntimeEntityTypeDef | undefined = runtime.entityTypes[currKey];
+    currKey = def?.baseType
+      ? (index.getEntityType(def.baseType)?.name ?? def.baseType)
+      : undefined;
   }
-  return op.name === importTarget;
+
+  return result;
 }
 
 // ============================================================================
@@ -279,82 +427,88 @@ function matchesImportTarget(
 // ============================================================================
 
 function serializeTypeRefLiteral(ref: TypeRef): string {
-  const parts: string[] = [`kind: ${JSON.stringify(ref.kind)}`];
-  if (ref.kind === 'primitive') {
-    parts.push(`type: ${JSON.stringify(ref.type)}`);
-  } else {
-    parts.push(`target: ${JSON.stringify(ref.target)}`);
-  }
+  const head =
+    ref.kind === 'primitive'
+      ? `kind: "primitive", type: "${ref.type}"`
+      : `kind: "${ref.kind}", target: ${quoteString(ref.target)}`;
   if (ref.nullable === true) {
-    parts.push('nullable: true');
+    return ref.collection === true
+      ? `{ ${head}, nullable: true, collection: true }`
+      : `{ ${head}, nullable: true }`;
   }
-  if (ref.collection === true) {
-    parts.push('collection: true');
-  }
-  return `{ ${parts.join(', ')} }`;
+  return ref.collection === true ? `{ ${head}, collection: true }` : `{ ${head} }`;
 }
 
 function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
   const lines: string[] = ['{'];
-  lines.push(`  namespace: ${JSON.stringify(runtime.namespace)},`);
+  lines.push(`  namespace: ${quoteString(runtime.namespace)},`);
   if (runtime.alias !== undefined) {
-    lines.push(`  alias: ${JSON.stringify(runtime.alias)},`);
+    lines.push(`  alias: ${quoteString(runtime.alias)},`);
   }
 
   // enums
-  const enumKeys = Object.keys(runtime.enums).sort(compareAscii);
+  const enumKeys = getSortedKeys(runtime.enums);
   if (enumKeys.length === 0) {
     lines.push('  enums: {},');
   } else {
     lines.push('  enums: {');
-    for (const enumKey of enumKeys) {
+    for (let i = 0; i < enumKeys.length; i++) {
+      const enumKey = enumKeys[i]!;
       const def = runtime.enums[enumKey]!;
-      const members = Object.keys(def.members)
-        .sort(compareAscii)
-        .map((m) => `${formatObjectLiteralKey(m)}: ${def.members[m]!}`)
-        .join(', ');
-      const nsPart = def.namespace !== undefined ? `, namespace: ${JSON.stringify(def.namespace)}` : '';
+      const memberKeys = getSortedKeys(def.members);
+      const memberParts: string[] = new Array<string>(memberKeys.length);
+      for (let j = 0; j < memberKeys.length; j++) {
+        const m = memberKeys[j]!;
+        memberParts[j] = `${formatObjectLiteralKey(m)}: ${def.members[m]!}`;
+      }
+      const nsPart = def.namespace !== undefined ? `, namespace: ${quoteString(def.namespace)}` : '';
       lines.push(
-        `    ${formatObjectLiteralKey(enumKey)}: { isFlags: ${def.isFlags}, members: { ${members} }${nsPart} },`,
+        `    ${formatObjectLiteralKey(enumKey)}: { isFlags: ${def.isFlags}, members: { ${memberParts.join(', ')} }${nsPart} },`,
       );
     }
     lines.push('  },');
   }
 
   // complexTypes
-  const complexKeys = Object.keys(runtime.complexTypes).sort(compareAscii);
+  const complexKeys = getSortedKeys(runtime.complexTypes);
   if (complexKeys.length === 0) {
     lines.push('  complexTypes: {},');
   } else {
     lines.push('  complexTypes: {');
-    for (const ctKey of complexKeys) {
+    for (let i = 0; i < complexKeys.length; i++) {
+      const ctKey = complexKeys[i]!;
       const def = runtime.complexTypes[ctKey]!;
       lines.push(`    ${formatObjectLiteralKey(ctKey)}: {`);
       if (def.baseType !== undefined) {
-        lines.push(`      baseType: ${JSON.stringify(def.baseType)},`);
+        lines.push(`      baseType: ${quoteString(def.baseType)},`);
       }
-      const propKeys = Object.keys(def.properties).sort(compareAscii);
+      const propKeys = getSortedKeys(def.properties);
       if (propKeys.length === 0) {
         lines.push('      properties: {},');
       } else {
         lines.push('      properties: {');
-        for (const p of propKeys) {
+        for (let j = 0; j < propKeys.length; j++) {
+          const p = propKeys[j]!;
           lines.push(
             `        ${formatObjectLiteralKey(p)}: ${serializeTypeRefLiteral(def.properties[p]!)},`,
           );
         }
         lines.push('      },');
       }
-      if (def.navigations && Object.keys(def.navigations).length > 0) {
-        lines.push('      navigations: {');
-        for (const n of Object.keys(def.navigations).sort(compareAscii)) {
-          const nav = def.navigations[n]!;
-          const nullPart = nav.nullable === true ? ', nullable: true' : '';
-          lines.push(
-            `        ${formatObjectLiteralKey(n)}: { target: ${JSON.stringify(nav.target)}, collection: ${nav.collection}${nullPart} },`,
-          );
+      if (def.navigations) {
+        const navKeys = getSortedKeys(def.navigations);
+        if (navKeys.length > 0) {
+          lines.push('      navigations: {');
+          for (let j = 0; j < navKeys.length; j++) {
+            const n = navKeys[j]!;
+            const nav = def.navigations[n]!;
+            const nullPart = nav.nullable === true ? ', nullable: true' : '';
+            lines.push(
+              `        ${formatObjectLiteralKey(n)}: { target: ${quoteString(nav.target)}, collection: ${nav.collection}${nullPart} },`,
+            );
+          }
+          lines.push('      },');
         }
-        lines.push('      },');
       }
       lines.push('    },');
     }
@@ -362,16 +516,17 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
   }
 
   // entityTypes
-  const entityKeys = Object.keys(runtime.entityTypes).sort(compareAscii);
+  const entityKeys = getSortedKeys(runtime.entityTypes);
   if (entityKeys.length === 0) {
     lines.push('  entityTypes: {},');
   } else {
     lines.push('  entityTypes: {');
-    for (const etKey of entityKeys) {
+    for (let i = 0; i < entityKeys.length; i++) {
+      const etKey = entityKeys[i]!;
       const def = runtime.entityTypes[etKey]!;
       lines.push(`    ${formatObjectLiteralKey(etKey)}: {`);
       if (def.baseType !== undefined) {
-        lines.push(`      baseType: ${JSON.stringify(def.baseType)},`);
+        lines.push(`      baseType: ${quoteString(def.baseType)},`);
       }
       if (def.abstract === true) {
         lines.push('      abstract: true,');
@@ -379,33 +534,37 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
       if (def.keys.length === 0) {
         lines.push('      keys: [],');
       } else {
-        const keyItems = def.keys
-          .map((k) => `{ name: ${JSON.stringify(k.name)}, type: ${serializeTypeRefLiteral(k.type)} }`)
-          .join(', ');
-        lines.push(`      keys: [${keyItems}],`);
+        const keyItems = new Array<string>(def.keys.length);
+        for (let j = 0; j < def.keys.length; j++) {
+          const k = def.keys[j]!;
+          keyItems[j] = `{ name: ${quoteString(k.name)}, type: ${serializeTypeRefLiteral(k.type)} }`;
+        }
+        lines.push(`      keys: [${keyItems.join(', ')}],`);
       }
-      const propKeys = Object.keys(def.properties).sort(compareAscii);
+      const propKeys = getSortedKeys(def.properties);
       if (propKeys.length === 0) {
         lines.push('      properties: {},');
       } else {
         lines.push('      properties: {');
-        for (const p of propKeys) {
+        for (let j = 0; j < propKeys.length; j++) {
+          const p = propKeys[j]!;
           lines.push(
             `        ${formatObjectLiteralKey(p)}: ${serializeTypeRefLiteral(def.properties[p]!)},`,
           );
         }
         lines.push('      },');
       }
-      const navKeys = Object.keys(def.navigations).sort(compareAscii);
+      const navKeys = getSortedKeys(def.navigations);
       if (navKeys.length === 0) {
         lines.push('      navigations: {},');
       } else {
         lines.push('      navigations: {');
-        for (const n of navKeys) {
+        for (let j = 0; j < navKeys.length; j++) {
+          const n = navKeys[j]!;
           const nav = def.navigations[n]!;
           const nullPart = nav.nullable === true ? ', nullable: true' : '';
           lines.push(
-            `        ${formatObjectLiteralKey(n)}: { target: ${JSON.stringify(nav.target)}, collection: ${nav.collection}${nullPart} },`,
+            `        ${formatObjectLiteralKey(n)}: { target: ${quoteString(nav.target)}, collection: ${nav.collection}${nullPart} },`,
           );
         }
         lines.push('      },');
@@ -416,28 +575,27 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
   }
 
   // entitySets
-  const setKeys = Object.keys(runtime.entitySets).sort(compareAscii);
+  const setKeys = getSortedKeys(runtime.entitySets);
   if (setKeys.length === 0) {
     lines.push('  entitySets: {},');
   } else {
     lines.push('  entitySets: {');
-    for (const setKey of setKeys) {
+    for (let i = 0; i < setKeys.length; i++) {
+      const setKey = setKeys[i]!;
       const def = runtime.entitySets[setKey]!;
-      const bindings = def.navigationBindings
-        ? Object.keys(def.navigationBindings).sort(compareAscii)
-        : [];
+      const bindings = def.navigationBindings ? getSortedKeys(def.navigationBindings) : [];
       if (bindings.length === 0) {
         lines.push(
-          `    ${formatObjectLiteralKey(setKey)}: { entityType: ${JSON.stringify(def.entityType)} },`,
+          `    ${formatObjectLiteralKey(setKey)}: { entityType: ${quoteString(def.entityType)} },`,
         );
       } else {
-        const bindingItems = bindings
-          .map(
-            (b) => `${formatObjectLiteralKey(b)}: ${JSON.stringify(def.navigationBindings![b]!)}`,
-          )
-          .join(', ');
+        const bindingItems = new Array<string>(bindings.length);
+        for (let j = 0; j < bindings.length; j++) {
+          const b = bindings[j]!;
+          bindingItems[j] = `${formatObjectLiteralKey(b)}: ${quoteString(def.navigationBindings![b]!)}`;
+        }
         lines.push(
-          `    ${formatObjectLiteralKey(setKey)}: { entityType: ${JSON.stringify(def.entityType)}, navigationBindings: { ${bindingItems} } },`,
+          `    ${formatObjectLiteralKey(setKey)}: { entityType: ${quoteString(def.entityType)}, navigationBindings: { ${bindingItems.join(', ')} } },`,
         );
       }
     }
@@ -445,28 +603,27 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
   }
 
   // singletons
-  const singletonKeys = Object.keys(runtime.singletons).sort(compareAscii);
+  const singletonKeys = getSortedKeys(runtime.singletons);
   if (singletonKeys.length === 0) {
     lines.push('  singletons: {},');
   } else {
     lines.push('  singletons: {');
-    for (const sKey of singletonKeys) {
+    for (let i = 0; i < singletonKeys.length; i++) {
+      const sKey = singletonKeys[i]!;
       const def = runtime.singletons[sKey]!;
-      const bindings = def.navigationBindings
-        ? Object.keys(def.navigationBindings).sort(compareAscii)
-        : [];
+      const bindings = def.navigationBindings ? getSortedKeys(def.navigationBindings) : [];
       if (bindings.length === 0) {
         lines.push(
-          `    ${formatObjectLiteralKey(sKey)}: { entityType: ${JSON.stringify(def.entityType)} },`,
+          `    ${formatObjectLiteralKey(sKey)}: { entityType: ${quoteString(def.entityType)} },`,
         );
       } else {
-        const bindingItems = bindings
-          .map(
-            (b) => `${formatObjectLiteralKey(b)}: ${JSON.stringify(def.navigationBindings![b]!)}`,
-          )
-          .join(', ');
+        const bindingItems = new Array<string>(bindings.length);
+        for (let j = 0; j < bindings.length; j++) {
+          const b = bindings[j]!;
+          bindingItems[j] = `${formatObjectLiteralKey(b)}: ${quoteString(def.navigationBindings![b]!)}`;
+        }
         lines.push(
-          `    ${formatObjectLiteralKey(sKey)}: { entityType: ${JSON.stringify(def.entityType)}, navigationBindings: { ${bindingItems} } },`,
+          `    ${formatObjectLiteralKey(sKey)}: { entityType: ${quoteString(def.entityType)}, navigationBindings: { ${bindingItems.join(', ')} } },`,
         );
       }
     }
@@ -480,29 +637,31 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
       return;
     }
     lines.push(`  ${fieldName}: [`);
-    for (const op of ops) {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]!;
       lines.push('    {');
-      lines.push(`      kind: ${JSON.stringify(op.kind)},`);
-      lines.push(`      name: ${JSON.stringify(op.name)},`);
+      lines.push(`      kind: "${op.kind}",`);
+      lines.push(`      name: ${quoteString(op.name)},`);
       if (op.namespace !== undefined) {
-        lines.push(`      namespace: ${JSON.stringify(op.namespace)},`);
+        lines.push(`      namespace: ${quoteString(op.namespace)},`);
       }
       lines.push(`      isBound: ${op.isBound},`);
       if (op.bindingParameterName !== undefined) {
-        lines.push(`      bindingParameterName: ${JSON.stringify(op.bindingParameterName)},`);
+        lines.push(`      bindingParameterName: ${quoteString(op.bindingParameterName)},`);
       }
       if (op.bindingEntityType !== undefined) {
-        lines.push(`      bindingEntityType: ${JSON.stringify(op.bindingEntityType)},`);
+        lines.push(`      bindingEntityType: ${quoteString(op.bindingEntityType)},`);
       }
       if (op.bindingCollection !== undefined) {
         lines.push(`      bindingCollection: ${op.bindingCollection},`);
       }
-      const paramKeys = Object.keys(op.parameters).sort(compareAscii);
+      const paramKeys = Object.keys(op.parameters);
       if (paramKeys.length === 0) {
         lines.push('      parameters: {},');
       } else {
         lines.push('      parameters: {');
-        for (const p of paramKeys) {
+        for (let j = 0; j < paramKeys.length; j++) {
+          const p = paramKeys[j]!;
           lines.push(
             `        ${formatObjectLiteralKey(p)}: ${serializeTypeRefLiteral(op.parameters[p]!)},`,
           );
@@ -522,14 +681,15 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
 
   // actionImports & functionImports
   const serializeImports = (fieldName: string, imports: Readonly<Record<string, string>>): void => {
-    const keys = Object.keys(imports).sort(compareAscii);
+    const keys = getSortedKeys(imports);
     if (keys.length === 0) {
       lines.push(`  ${fieldName}: {},`);
       return;
     }
     lines.push(`  ${fieldName}: {`);
-    for (const k of keys) {
-      lines.push(`    ${formatObjectLiteralKey(k)}: ${JSON.stringify(imports[k]!)},`);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      lines.push(`    ${formatObjectLiteralKey(k)}: ${quoteString(imports[k]!)},`);
     }
     lines.push('  },');
   };
@@ -555,6 +715,7 @@ function serializeRuntimeSchemaLiteral(runtime: RuntimeSchema): string {
 export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
   const { runtime } = finalized;
   const index: SchemaIndex = getSchemaIndex(runtime);
+  const opIndex = buildOperationLookupIndex(runtime, index);
 
   const safeNamespace = sanitizeNamespaceSnake(runtime.namespace);
   const schemaExportName = `${safeNamespace}_schema`;
@@ -568,14 +729,15 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
   );
 
   // Allocate identifiers for enums, complexTypes, and entityTypes in deterministic order.
-  const enumKeys = Object.keys(runtime.enums).sort(compareAscii);
-  const complexKeys = Object.keys(runtime.complexTypes).sort(compareAscii);
-  const entityKeys = Object.keys(runtime.entityTypes).sort(compareAscii);
+  const enumKeys = getSortedKeys(runtime.enums);
+  const complexKeys = getSortedKeys(runtime.complexTypes);
+  const entityKeys = getSortedKeys(runtime.entityTypes);
 
   const enumValueConstNames = new Map<string, string>();
   const enumOutputTypeNames = new Map<string, string>();
   const enumInputTypeNames = new Map<string, string>();
-  for (const key of enumKeys) {
+  for (let i = 0; i < enumKeys.length; i++) {
+    const key = enumKeys[i]!;
     const baseName = toPascalCaseIdentifier(key, 'Enum');
     const constName = allocator.allocate(baseName);
     enumValueConstNames.set(key, constName);
@@ -586,7 +748,8 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
 
   const complexOutputNames = new Map<string, string>();
   const complexInputNames = new Map<string, string>();
-  for (const key of complexKeys) {
+  for (let i = 0; i < complexKeys.length; i++) {
+    const key = complexKeys[i]!;
     const outName = allocator.allocate(toPascalCaseIdentifier(key, 'Complex'));
     const inName = allocator.allocate(`${outName}Input`);
     complexOutputNames.set(key, outName);
@@ -595,7 +758,8 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
 
   const entityOutputNames = new Map<string, string>();
   const entityInputNames = new Map<string, string>();
-  for (const key of entityKeys) {
+  for (let i = 0; i < entityKeys.length; i++) {
+    const key = entityKeys[i]!;
     const outName = allocator.allocate(toPascalCaseIdentifier(key, 'Entity'));
     const inName = allocator.allocate(`${outName}Input`);
     entityOutputNames.set(key, outName);
@@ -694,7 +858,7 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
           usedSchemaTypes.add('EntityParamRef');
           const keyType = getEntityKeyParamType(ref.target);
           const inputName = entityInputNames.get(ref.target) ?? 'object';
-          const refType = `EntityParamRef<${JSON.stringify(ref.target)}, ${keyType}, ${inputName}>`;
+          const refType = `EntityParamRef<${quoteString(ref.target)}, ${keyType}, ${inputName}>`;
           return wrapInputTs(refType, ref);
         }
         return wrapInputTs(entityInputNames.get(ref.target) ?? 'Record<string, unknown>', ref);
@@ -737,7 +901,7 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
     if (existing) {
       return existing;
     }
-    const paramEntries = Object.keys(op.parameters).sort(compareAscii);
+    const paramEntries = Object.keys(op.parameters);
     if (paramEntries.length === 0) {
       return 'Record<never, never>';
     }
@@ -751,11 +915,13 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
     );
     opParamsInterfaceNames.set(op, ifaceName);
 
-    const fields = paramEntries.map((paramName) => {
+    const fields = new Array<string>(paramEntries.length);
+    for (let i = 0; i < paramEntries.length; i++) {
+      const paramName = paramEntries[i]!;
       const paramRef = op.parameters[paramName]!;
       const opt = paramRef.nullable === true ? '?' : '';
-      return `  readonly ${formatTypeMemberKey(paramName)}${opt}: ${mapRefInput(paramRef, 'param')};`;
-    });
+      fields[i] = `  readonly ${formatTypeMemberKey(paramName)}${opt}: ${mapRefInput(paramRef, 'param')};`;
+    }
     opParamsBlocks.push(`export interface ${ifaceName} {\n${fields.join('\n')}\n}`);
     return ifaceName;
   };
@@ -771,7 +937,14 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
     ops: readonly RuntimeOperationDef[],
     ownerPrefix: string,
   ): string => {
-    return ops.map((op) => formatOperationModel(op, ownerPrefix)).join(' | ');
+    if (ops.length === 1) {
+      return formatOperationModel(ops[0]!, ownerPrefix);
+    }
+    const formatted = new Array<string>(ops.length);
+    for (let i = 0; i < ops.length; i++) {
+      formatted[i] = formatOperationModel(ops[i]!, ownerPrefix);
+    }
+    return formatted.join(' | ');
   };
 
   // --------------------------------------------------------------------------
@@ -783,15 +956,17 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
   // 1. Enums
   if (enumKeys.length > 0) {
     const enumLines: string[] = [];
-    for (const enumKey of enumKeys) {
+    for (let i = 0; i < enumKeys.length; i++) {
+      const enumKey = enumKeys[i]!;
       const def = runtime.enums[enumKey]!;
       const constName = enumValueConstNames.get(enumKey)!;
       const outTypeName = enumOutputTypeNames.get(enumKey)!;
       const inTypeName = enumInputTypeNames.get(enumKey)!;
-      const memberNames = Object.keys(def.members).sort(compareAscii);
+      const memberNames = getSortedKeys(def.members);
 
       enumLines.push(`export const ${constName} = {`);
-      for (const m of memberNames) {
+      for (let j = 0; j < memberNames.length; j++) {
+        const m = memberNames[j]!;
         enumLines.push(`  ${formatObjectLiteralKey(m)}: ${def.members[m]!},`);
       }
       enumLines.push('} as const;');
@@ -823,23 +998,26 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
   // 2. ComplexTypes (flattened output + input interfaces)
   if (complexKeys.length > 0) {
     const complexLines: string[] = [];
-    for (const ctKey of complexKeys) {
+    for (let i = 0; i < complexKeys.length; i++) {
+      const ctKey = complexKeys[i]!;
       const flatProps = collectFlattenedProperties<RuntimeComplexTypeDef>(ctKey, runtime.complexTypes);
       const outName = complexOutputNames.get(ctKey)!;
       const inName = complexInputNames.get(ctKey)!;
-      const propNames = Object.keys(flatProps).sort(compareAscii);
+      const propNames = getSortedKeys(flatProps);
 
       if (propNames.length === 0) {
         complexLines.push(`export interface ${outName} {}`);
         complexLines.push(`export interface ${inName} {}`);
       } else {
-        const outFields = propNames.map(
-          (p) => `  readonly ${formatTypeMemberKey(p)}: ${mapRefOutput(flatProps[p]!)};`,
-        );
-        const inFields = propNames.map(
-          (p) =>
-            `  readonly ${formatTypeMemberKey(p)}: ${mapRefInput(flatProps[p]!, 'property')};`,
-        );
+        const outFields = new Array<string>(propNames.length);
+        const inFields = new Array<string>(propNames.length);
+        for (let j = 0; j < propNames.length; j++) {
+          const p = propNames[j]!;
+          const memberKey = formatTypeMemberKey(p);
+          const ref = flatProps[p]!;
+          outFields[j] = `  readonly ${memberKey}: ${mapRefOutput(ref)};`;
+          inFields[j] = `  readonly ${memberKey}: ${mapRefInput(ref, 'property')};`;
+        }
         complexLines.push(`export interface ${outName} {\n${outFields.join('\n')}\n}`);
         complexLines.push(`export interface ${inName} {\n${inFields.join('\n')}\n}`);
       }
@@ -847,26 +1025,35 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
     sections.push(complexLines.join('\n\n'));
   }
 
-  // 3. EntityTypes (flattened output + input interfaces)
+  // 3. EntityTypes (flattened output + input interfaces) & cache flattened props for Section 4
+  const entityFlatPropsCache = new Map<
+    string,
+    { readonly flatProps: Readonly<Record<string, TypeRef>>; readonly propNames: readonly string[] }
+  >();
+
   if (entityKeys.length > 0) {
     const entityLines: string[] = [];
-    for (const etKey of entityKeys) {
+    for (let i = 0; i < entityKeys.length; i++) {
+      const etKey = entityKeys[i]!;
       const flatProps = collectFlattenedProperties<RuntimeEntityTypeDef>(etKey, runtime.entityTypes);
       const outName = entityOutputNames.get(etKey)!;
       const inName = entityInputNames.get(etKey)!;
-      const propNames = Object.keys(flatProps).sort(compareAscii);
+      const propNames = getSortedKeys(flatProps);
+      entityFlatPropsCache.set(etKey, { flatProps, propNames });
 
       if (propNames.length === 0) {
         entityLines.push(`export interface ${outName} {}`);
         entityLines.push(`export interface ${inName} {}`);
       } else {
-        const outFields = propNames.map(
-          (p) => `  readonly ${formatTypeMemberKey(p)}: ${mapRefOutput(flatProps[p]!)};`,
-        );
-        const inFields = propNames.map(
-          (p) =>
-            `  readonly ${formatTypeMemberKey(p)}: ${mapRefInput(flatProps[p]!, 'property')};`,
-        );
+        const outFields = new Array<string>(propNames.length);
+        const inFields = new Array<string>(propNames.length);
+        for (let j = 0; j < propNames.length; j++) {
+          const p = propNames[j]!;
+          const memberKey = formatTypeMemberKey(p);
+          const ref = flatProps[p]!;
+          outFields[j] = `  readonly ${memberKey}: ${mapRefOutput(ref)};`;
+          inFields[j] = `  readonly ${memberKey}: ${mapRefInput(ref, 'property')};`;
+        }
         entityLines.push(`export interface ${outName} {\n${outFields.join('\n')}\n}`);
         entityLines.push(`export interface ${inName} {\n${inFields.join('\n')}\n}`);
       }
@@ -876,23 +1063,52 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
 
   // 4. Build EntityModel blocks & ServiceModel interface
   const entityModelBlocks: string[] = [];
-  for (const etKey of entityKeys) {
+  for (let i = 0; i < entityKeys.length; i++) {
+    const etKey = entityKeys[i]!;
     const resolved = index.getEntityType(etKey)!;
-    const flatProps = collectFlattenedProperties<RuntimeEntityTypeDef>(etKey, runtime.entityTypes);
+    const cached = entityFlatPropsCache.get(etKey)!;
+    const flatProps = cached.flatProps;
+    const propNames = cached.propNames;
     const outName = entityOutputNames.get(etKey)!;
     const inName = entityInputNames.get(etKey)!;
-    const propNames = Object.keys(flatProps).sort(compareAscii);
-    const navNames = Object.keys(resolved.navigations).sort(compareAscii);
-    const boundOps = resolveBoundOpsForEntity(etKey, runtime);
+    const navNames = getSortedKeys(resolved.navigations);
 
-    const filterPropsLines = propNames.map((p) => {
+    const entityActions = collectBoundOpsAlongChain(
+      etKey,
+      runtime,
+      index,
+      opIndex.entityActionsByEntity,
+    );
+    const collectionActions = collectBoundOpsAlongChain(
+      etKey,
+      runtime,
+      index,
+      opIndex.collectionActionsByEntity,
+    );
+    const entityFunctions = collectBoundOpsAlongChain(
+      etKey,
+      runtime,
+      index,
+      opIndex.entityFunctionsByEntity,
+    );
+    const collectionFunctions = collectBoundOpsAlongChain(
+      etKey,
+      runtime,
+      index,
+      opIndex.collectionFunctionsByEntity,
+    );
+
+    const filterPropsLines = new Array<string>(propNames.length);
+    for (let j = 0; j < propNames.length; j++) {
       usedSchemaTypes.add('FilterPropDescriptor');
+      const p = propNames[j]!;
       const ref = flatProps[p]!;
       const kind = getFilterPropKind(ref);
       const inputBase = mapFilterInputBase(ref);
       const nullableLiteral = ref.nullable === true ? 'true' : 'false';
-      return `        readonly ${formatTypeMemberKey(p)}: FilterPropDescriptor<'${kind}', ${inputBase}, ${nullableLiteral}>;`;
-    });
+      filterPropsLines[j] =
+        `        readonly ${formatTypeMemberKey(p)}: FilterPropDescriptor<'${kind}', ${inputBase}, ${nullableLiteral}>;`;
+    }
 
     const keyEntries = resolved.keys.map(
       (k) => `readonly ${formatTypeMemberKey(k.name)}: ${getKeyScalarType(k.type)}`,
@@ -901,21 +1117,26 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
     const singleKeyLiteral =
       resolved.keys.length === 1 ? getKeyScalarType(resolved.keys[0]!.type) : 'never';
 
-    const navLines = navNames.map((n) => {
+    const navLines = new Array<string>(navNames.length);
+    for (let j = 0; j < navNames.length; j++) {
+      const n = navNames[j]!;
       const nav = resolved.navigations[n]!;
       const nullableBool = nav.nullable === true ? 'true' : 'false';
-      return `        readonly ${formatTypeMemberKey(n)}: {\n          readonly target: ${JSON.stringify(nav.target)};\n          readonly collection: ${nav.collection};\n          readonly nullable: ${nullableBool};\n        };`;
-    });
+      navLines[j] =
+        `        readonly ${formatTypeMemberKey(n)}: {\n          readonly target: ${quoteString(nav.target)};\n          readonly collection: ${nav.collection};\n          readonly nullable: ${nullableBool};\n        };`;
+    }
 
     const formatOpMap = (map: ReadonlyMap<string, readonly RuntimeOperationDef[]>): string => {
-      const names = Array.from(map.keys()).sort(compareAscii);
-      if (names.length === 0) {
+      if (map.size === 0) {
         return '{}';
       }
-      const lines = names.map(
-        (opName) =>
-          `        readonly ${formatTypeMemberKey(opName)}: ${formatOperationOverloads(map.get(opName)!, outName)};`,
-      );
+      const names = Array.from(map.keys()).sort(compareAscii);
+      const lines = new Array<string>(names.length);
+      for (let j = 0; j < names.length; j++) {
+        const opName = names[j]!;
+        lines[j] =
+          `        readonly ${formatTypeMemberKey(opName)}: ${formatOperationOverloads(map.get(opName)!, outName)};`;
+      }
       return `{\n${lines.join('\n')}\n      }`;
     };
 
@@ -935,10 +1156,10 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
         ? '      readonly navigations: {};'
         : `      readonly navigations: {\n${navLines.join('\n')}\n      };`,
     );
-    lines.push(`      readonly entityActions: ${formatOpMap(boundOps.entityActions)};`);
-    lines.push(`      readonly collectionActions: ${formatOpMap(boundOps.collectionActions)};`);
-    lines.push(`      readonly entityFunctions: ${formatOpMap(boundOps.entityFunctions)};`);
-    lines.push(`      readonly collectionFunctions: ${formatOpMap(boundOps.collectionFunctions)};`);
+    lines.push(`      readonly entityActions: ${formatOpMap(entityActions)};`);
+    lines.push(`      readonly collectionActions: ${formatOpMap(collectionActions)};`);
+    lines.push(`      readonly entityFunctions: ${formatOpMap(entityFunctions)};`);
+    lines.push(`      readonly collectionFunctions: ${formatOpMap(collectionFunctions)};`);
     lines.push('    };');
     entityModelBlocks.push(lines.join('\n'));
   }
@@ -946,17 +1167,19 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
   // Unbound operations in ServiceModel
   const buildUnboundMapBlock = (
     imports: Readonly<Record<string, string>>,
-    ops: readonly RuntimeOperationDef[],
+    shortMap: ReadonlyMap<string, readonly RuntimeOperationDef[]>,
+    qualMap: ReadonlyMap<string, readonly RuntimeOperationDef[]>,
   ): string => {
-    const impNames = Object.keys(imports).sort(compareAscii);
+    const impNames = getSortedKeys(imports);
     if (impNames.length === 0) {
       return '{}';
     }
     const entries: string[] = [];
-    for (const impName of impNames) {
+    for (let i = 0; i < impNames.length; i++) {
+      const impName = impNames[i]!;
       const target = imports[impName]!;
-      const matches = ops.filter((op) => !op.isBound && matchesImportTarget(op, target, runtime));
-      if (matches.length === 0) {
+      const matches = target.includes('.') ? qualMap.get(target) : shortMap.get(target);
+      if (!matches || matches.length === 0) {
         continue;
       }
       entries.push(
@@ -966,26 +1189,30 @@ export function emitSchemaModule(finalized: FinalizedCsdlModel): string {
     return entries.length === 0 ? '{}' : `{\n${entries.join('\n')}\n  }`;
   };
 
-  const unboundActionsBlock = buildUnboundMapBlock(runtime.actionImports, runtime.actions);
-  const unboundFunctionsBlock = buildUnboundMapBlock(runtime.functionImports, runtime.functions);
+  const unboundActionsBlock = buildUnboundMapBlock(
+    runtime.actionImports,
+    opIndex.unboundActionsByShort,
+    opIndex.unboundActionsByQualified,
+  );
+  const unboundFunctionsBlock = buildUnboundMapBlock(
+    runtime.functionImports,
+    opIndex.unboundFunctionsByShort,
+    opIndex.unboundFunctionsByQualified,
+  );
 
   if (opParamsBlocks.length > 0) {
     sections.push(opParamsBlocks.join('\n\n'));
   }
 
-  const entitySetsLines = Object.keys(runtime.entitySets)
-    .sort(compareAscii)
-    .map(
-      (s) =>
-        `    readonly ${formatTypeMemberKey(s)}: ${JSON.stringify(runtime.entitySets[s]!.entityType)};`,
-    );
+  const entitySetKeys = getSortedKeys(runtime.entitySets);
+  const entitySetsLines = entitySetKeys.map(
+    (s) => `    readonly ${formatTypeMemberKey(s)}: ${quoteString(runtime.entitySets[s]!.entityType)};`,
+  );
 
-  const singletonsLines = Object.keys(runtime.singletons)
-    .sort(compareAscii)
-    .map(
-      (s) =>
-        `    readonly ${formatTypeMemberKey(s)}: ${JSON.stringify(runtime.singletons[s]!.entityType)};`,
-    );
+  const singletonKeys = getSortedKeys(runtime.singletons);
+  const singletonsLines = singletonKeys.map(
+    (s) => `    readonly ${formatTypeMemberKey(s)}: ${quoteString(runtime.singletons[s]!.entityType)};`,
+  );
 
   const enumModelLines = enumKeys.map(
     (k) => `    readonly ${formatTypeMemberKey(k)}: typeof ${enumValueConstNames.get(k)!};`,

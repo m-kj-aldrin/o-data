@@ -143,4 +143,43 @@ describe('Pass 4: emitSchemaModule', () => {
     expect(code).toContain('export interface Object_2 {');
     expect(code).toContain('["__proto__"]:');
   });
+
+  test('emits operation *Params interface fields and runtime parameters in CSDL declaration order', () => {
+    const paramOrderXml = `<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:DataServices>
+    <Schema Namespace="ParamOrder.Ns" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <EntityType Name="Person">
+        <Key><PropertyRef Name="UserName" /></Key>
+        <Property Name="UserName" Type="Edm.String" Nullable="false" />
+      </EntityType>
+      <Action Name="ShareTrip" IsBound="true">
+        <Parameter Name="person" Type="ParamOrder.Ns.Person" Nullable="false" />
+        <Parameter Name="userName" Type="Edm.String" Nullable="false" />
+        <Parameter Name="tripId" Type="Edm.Int32" Nullable="false" />
+      </Action>
+      <EntityContainer Name="C">
+        <EntitySet Name="People" EntityType="ParamOrder.Ns.Person" />
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>`;
+
+    const finalized = finalizeCsdlModel(parseCsdl(paramOrderXml));
+    const code = emitSchemaModule(finalized);
+
+    const ifaceIdx = code.indexOf('export interface Person_ShareTripActionParams');
+    const ifaceEnd = code.indexOf('}', ifaceIdx);
+    const ifaceBlock = code.slice(ifaceIdx, ifaceEnd);
+    expect(ifaceBlock.indexOf('userName')).toBeGreaterThan(-1);
+    expect(ifaceBlock.indexOf('tripId')).toBeGreaterThan(ifaceBlock.indexOf('userName'));
+
+    const runtimeParamsIdx = code.indexOf('parameters: {', code.indexOf('name: "ShareTrip"'));
+    const runtimeParamsEnd = code.indexOf('\n      },', runtimeParamsIdx);
+    const runtimeParamsBlock = code.slice(runtimeParamsIdx, runtimeParamsEnd);
+    expect(runtimeParamsBlock.indexOf('userName:')).toBeGreaterThan(-1);
+    expect(runtimeParamsBlock.indexOf('tripId:')).toBeGreaterThan(
+      runtimeParamsBlock.indexOf('userName:'),
+    );
+  });
 });

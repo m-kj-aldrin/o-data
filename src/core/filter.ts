@@ -1,4 +1,4 @@
-import type { SchemaIndex } from '../schema/index-cache.js';
+import type { ResolvedEntityType, SchemaIndex } from '../schema/index-cache.js';
 import type {
   EntityModel,
   FilterPropDescriptor,
@@ -207,10 +207,15 @@ export interface FilterBuilder<
 }
 
 // ============================================================================
-// AST Helpers & Runtime FilterBuilder Implementation
+// AST Helpers & Prototype-Based FilterBuilder Implementation
 // ============================================================================
 
 const EMPTY_NODE: FilterNode = Object.freeze({ kind: 'empty' });
+const EMPTY_EXPR: FilterExpr = Object.freeze({
+  [FILTER_EXPR_SYMBOL]: true as const,
+  node: EMPTY_NODE,
+});
+const EMPTY_PATH: readonly string[] = Object.freeze([]);
 
 const ORDERABLE_EDM_TYPES: ReadonlySet<string> = new Set([
   'Edm.String',
@@ -228,22 +233,28 @@ const ORDERABLE_EDM_TYPES: ReadonlySet<string> = new Set([
   'Edm.Duration',
 ]);
 
-function freezeNode<T extends FilterNode>(node: T): T {
-  if (node.kind === 'clause') {
-    Object.freeze(node.path);
-  } else if (node.kind === 'logical') {
-    Object.freeze(node.nodes);
-  } else if (node.kind === 'lambda') {
-    Object.freeze(node.path);
+const singlePathCache = new WeakMap<ResolvedEntityType, Map<string, readonly [string]>>();
+const rootBuilderCache = new WeakMap<SchemaIndex, Map<string, FilterBuilderImpl>>();
+
+function getCachedSinglePath(entityDef: ResolvedEntityType, prop: string): readonly [string] {
+  let map = singlePathCache.get(entityDef);
+  if (!map) {
+    map = new Map<string, readonly [string]>();
+    singlePathCache.set(entityDef, map);
   }
-  return Object.freeze(node);
+  let cached = map.get(prop);
+  if (!cached) {
+    cached = Object.freeze([prop] as const);
+    map.set(prop, cached);
+  }
+  return cached;
 }
 
 function makeFilterExpr(node: FilterNode): FilterExpr {
-  return Object.freeze({
+  return {
     [FILTER_EXPR_SYMBOL]: true as const,
     node,
-  });
+  };
 }
 
 /** Type guard checking whether a runtime value is a `FilterExpr`. */
@@ -251,7 +262,6 @@ export function isFilterExpr(value: unknown): value is FilterExpr {
   return (
     typeof value === 'object' &&
     value !== null &&
-    FILTER_EXPR_SYMBOL in value &&
     (value as FilterExpr)[FILTER_EXPR_SYMBOL] === true
   );
 }
@@ -264,29 +274,43 @@ export function extractFilterNode(expr: FilterExpr): FilterNode {
   return expr.node;
 }
 
-function normalizeLogicalArgs(args: readonly unknown[]): readonly FilterExpr[] {
-  if (args.length === 1 && Array.isArray(args[0])) {
-    return args[0] as readonly FilterExpr[];
-  }
-  return args as readonly FilterExpr[];
-}
+function buildLogicalNode(op: 'and' | 'or', args: readonly unknown[]): FilterNode {
+  const exprs: readonly FilterExpr[] =
+    args.length === 1 && Array.isArray(args[0])
+      ? (args[0] as readonly FilterExpr[])
+      : (args as readonly FilterExpr[]);
 
-function buildLogicalNode(op: 'and' | 'or', exprs: readonly FilterExpr[]): FilterNode {
-  const nonEmpty: FilterNode[] = [];
-  for (const expr of exprs) {
-    const node = extractFilterNode(expr);
-    if (node.kind !== 'empty') {
-      nonEmpty.push(node);
+  const len = exprs.length;
+  if (len === 0) {
+    return EMPTY_NODE;
+  }
+
+  let firstNonEmpty: FilterNode | undefined;
+  let nonEmpty: FilterNode[] | undefined;
+
+  for (let i = 0; i < len; i++) {
+    const node = extractFilterNode(exprs[i]!);
+    if (node.kind === 'empty') {
+      continue;
+    }
+    if (firstNonEmpty === undefined) {
+      firstNonEmpty = node;
+    } else {
+      if (!nonEmpty) {
+        nonEmpty = [firstNonEmpty, node];
+      } else {
+        nonEmpty.push(node);
+      }
     }
   }
 
-  if (nonEmpty.length === 0) {
+  if (firstNonEmpty === undefined) {
     return EMPTY_NODE;
   }
-  if (nonEmpty.length === 1) {
-    return nonEmpty[0]!;
+  if (!nonEmpty) {
+    return firstNonEmpty;
   }
-  return freezeNode({
+  return Object.freeze({
     kind: 'logical',
     op,
     nodes: Object.freeze(nonEmpty),
@@ -294,11 +318,19 @@ function buildLogicalNode(op: 'and' | 'or', exprs: readonly FilterExpr[]): Filte
 }
 
 function cloneSafeValue(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) {
+    return value;
+  }
   if (value instanceof Date) {
     return new Date(value.getTime());
   }
   if (Array.isArray(value)) {
-    return Object.freeze(value.map(cloneSafeValue));
+    const len = value.length;
+    const cloned = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) {
+      cloned[i] = cloneSafeValue(value[i]);
+    }
+    return Object.freeze(cloned);
   }
   return value;
 }
@@ -348,122 +380,195 @@ function assertClauseTypeAllowed(
   }
 }
 
-function createFilterBuilderInternal<
-  TModel extends ServiceModel,
-  TEntityName extends keyof TModel['entities'] & string
->(
-  entityTypeName: string,
-  index: SchemaIndex,
-  basePath: readonly string[],
-): FilterBuilder<TModel, TEntityName> {
-  const entityDef = index.getEntityType(entityTypeName);
-  if (!entityDef) {
-    throw new Error(`Unknown entity type "${entityTypeName}"`);
+class FilterBuilderImpl {
+  private readonly entityTypeName: string;
+  private readonly entityDef: ResolvedEntityType;
+  private readonly index: SchemaIndex;
+  private readonly basePath: readonly string[];
+
+  public constructor(
+    entityTypeName: string,
+    entityDef: ResolvedEntityType,
+    index: SchemaIndex,
+    basePath: readonly string[],
+  ) {
+    this.entityTypeName = entityTypeName;
+    this.entityDef = entityDef;
+    this.index = index;
+    this.basePath = basePath;
   }
 
-  const makeClause = (
-    op: FilterComparisonOp,
-    prop: string,
-    value: unknown,
-  ): FilterExpr => {
-    const propType = entityDef.properties[prop];
+  private makeClause(op: FilterComparisonOp, prop: string, value: unknown): FilterExpr {
+    const propType = this.entityDef.properties[prop];
     if (!propType) {
-      throw new Error(`Unknown property "${prop}" on entity type "${entityTypeName}"`);
+      throw new Error(`Unknown property "${prop}" on entity type "${this.entityTypeName}"`);
     }
 
     assertClauseTypeAllowed(op, prop, propType, value);
 
+    const path =
+      this.basePath.length === 0
+        ? getCachedSinglePath(this.entityDef, prop)
+        : Object.freeze([...this.basePath, prop]);
+
     return makeFilterExpr(
-      freezeNode({
+      Object.freeze({
         kind: 'clause',
-        path: Object.freeze([...basePath, prop]),
+        path,
         propType,
         op,
         value: cloneSafeValue(value),
       }),
     );
-  };
+  }
 
-  const makeLambda = (
+  private makeLambda(
     op: 'any' | 'all',
     navProp: string,
-    predicate: (builder: FilterBuilder<TModel, never>) => FilterExpr,
-  ): FilterExpr => {
-    const navDef = entityDef.navigations[navProp];
+    predicate: (builder: FilterBuilder<ServiceModel, string>) => FilterExpr,
+  ): FilterExpr {
+    const navDef = this.entityDef.navigations[navProp];
     if (!navDef) {
-      throw new Error(`Unknown navigation "${navProp}" on entity type "${entityTypeName}"`);
+      throw new Error(`Unknown navigation "${navProp}" on entity type "${this.entityTypeName}"`);
     }
     if (!navDef.collection) {
       throw new Error(
-        `Navigation "${navProp}" on entity type "${entityTypeName}" is single-valued; use nav() instead of ${op}()`,
+        `Navigation "${navProp}" on entity type "${this.entityTypeName}" is single-valued; use nav() instead of ${op}()`,
       );
     }
 
-    const innerBuilder = createFilterBuilderInternal<TModel, never>(
-      navDef.target,
-      index,
-      [],
-    );
-    const predicateNode = extractFilterNode(predicate(innerBuilder));
+    const innerBuilder = getOrCreateRootBuilder(navDef.target, this.index);
+    const predicateNode = extractFilterNode(predicate(innerBuilder as unknown as FilterBuilder<ServiceModel, string>));
+    const path =
+      this.basePath.length === 0
+        ? getCachedSinglePath(this.entityDef, navProp)
+        : Object.freeze([...this.basePath, navProp]);
 
     return makeFilterExpr(
-      freezeNode({
+      Object.freeze({
         kind: 'lambda',
         op,
-        path: Object.freeze([...basePath, navProp]),
+        path,
         predicate: predicateNode,
       }),
     );
-  };
+  }
 
-  const builder: FilterBuilder<TModel, TEntityName> = {
-    eq: (prop, value) => makeClause('eq', prop, value),
-    ne: (prop, value) => makeClause('ne', prop, value),
-    gt: (prop, value) => makeClause('gt', prop, value),
-    ge: (prop, value) => makeClause('ge', prop, value),
-    lt: (prop, value) => makeClause('lt', prop, value),
-    le: (prop, value) => makeClause('le', prop, value),
-    in: (prop, values) => makeClause('in', prop, values),
-    contains: (prop, value) => makeClause('contains', prop, value),
-    startswith: (prop, value) => makeClause('startswith', prop, value),
-    endswith: (prop, value) => makeClause('endswith', prop, value),
+  public eq(prop: string, value: unknown): FilterExpr {
+    return this.makeClause('eq', prop, value);
+  }
 
-    and: (...args: readonly unknown[]) =>
-      makeFilterExpr(buildLogicalNode('and', normalizeLogicalArgs(args))),
+  public ne(prop: string, value: unknown): FilterExpr {
+    return this.makeClause('ne', prop, value);
+  }
 
-    or: (...args: readonly unknown[]) =>
-      makeFilterExpr(buildLogicalNode('or', normalizeLogicalArgs(args))),
+  public gt(prop: string, value: unknown): FilterExpr {
+    return this.makeClause('gt', prop, value);
+  }
 
-    not: (expr: FilterExpr) => {
-      const inner = extractFilterNode(expr);
-      if (inner.kind === 'empty') {
-        return makeFilterExpr(EMPTY_NODE);
-      }
-      return makeFilterExpr(freezeNode({ kind: 'not', node: inner }));
-    },
+  public ge(prop: string, value: unknown): FilterExpr {
+    return this.makeClause('ge', prop, value);
+  }
 
-    nav: (navProp, predicate) => {
-      const navDef = entityDef.navigations[navProp];
-      if (!navDef) {
-        throw new Error(`Unknown navigation "${navProp}" on entity type "${entityTypeName}"`);
-      }
-      if (navDef.collection) {
-        throw new Error(
-          `Navigation "${navProp}" on entity type "${entityTypeName}" is a collection; use any() or all() instead of nav()`,
-        );
-      }
-      const childBuilder = createFilterBuilderInternal<TModel, never>(
-        navDef.target,
-        index,
-        [...basePath, navProp],
+  public lt(prop: string, value: unknown): FilterExpr {
+    return this.makeClause('lt', prop, value);
+  }
+
+  public le(prop: string, value: unknown): FilterExpr {
+    return this.makeClause('le', prop, value);
+  }
+
+  public in(prop: string, values: readonly unknown[]): FilterExpr {
+    return this.makeClause('in', prop, values);
+  }
+
+  public contains(prop: string, value: string): FilterExpr {
+    return this.makeClause('contains', prop, value);
+  }
+
+  public startswith(prop: string, value: string): FilterExpr {
+    return this.makeClause('startswith', prop, value);
+  }
+
+  public endswith(prop: string, value: string): FilterExpr {
+    return this.makeClause('endswith', prop, value);
+  }
+
+  public and(...args: readonly unknown[]): FilterExpr {
+    return makeFilterExpr(buildLogicalNode('and', args));
+  }
+
+  public or(...args: readonly unknown[]): FilterExpr {
+    return makeFilterExpr(buildLogicalNode('or', args));
+  }
+
+  public not(expr: FilterExpr): FilterExpr {
+    const inner = extractFilterNode(expr);
+    if (inner.kind === 'empty') {
+      return EMPTY_EXPR;
+    }
+    return makeFilterExpr(Object.freeze({ kind: 'not', node: inner }));
+  }
+
+  public nav(
+    navProp: string,
+    predicate: (builder: FilterBuilder<ServiceModel, string>) => FilterExpr,
+  ): FilterExpr {
+    const navDef = this.entityDef.navigations[navProp];
+    if (!navDef) {
+      throw new Error(`Unknown navigation "${navProp}" on entity type "${this.entityTypeName}"`);
+    }
+    if (navDef.collection) {
+      throw new Error(
+        `Navigation "${navProp}" on entity type "${this.entityTypeName}" is a collection; use any() or all() instead of nav()`,
       );
-      return predicate(childBuilder as never);
-    },
+    }
+    const targetDef = this.index.getEntityType(navDef.target);
+    if (!targetDef) {
+      throw new Error(`Unknown entity type "${navDef.target}"`);
+    }
+    const childPath =
+      this.basePath.length === 0
+        ? getCachedSinglePath(this.entityDef, navProp)
+        : [...this.basePath, navProp];
+    const childBuilder = new FilterBuilderImpl(navDef.target, targetDef, this.index, childPath);
+    return predicate(childBuilder as unknown as FilterBuilder<ServiceModel, string>);
+  }
 
-    any: (navProp, predicate) => makeLambda('any', navProp, predicate as never),
-    all: (navProp, predicate) => makeLambda('all', navProp, predicate as never),
-  };
+  public any(
+    navProp: string,
+    predicate: (builder: FilterBuilder<ServiceModel, string>) => FilterExpr,
+  ): FilterExpr {
+    return this.makeLambda('any', navProp, predicate);
+  }
 
+  public all(
+    navProp: string,
+    predicate: (builder: FilterBuilder<ServiceModel, string>) => FilterExpr,
+  ): FilterExpr {
+    return this.makeLambda('all', navProp, predicate);
+  }
+}
+
+function getOrCreateRootBuilder(entityTypeName: string, index: SchemaIndex): FilterBuilderImpl {
+  let byEntity = rootBuilderCache.get(index);
+  if (byEntity) {
+    const cached = byEntity.get(entityTypeName);
+    if (cached) {
+      return cached;
+    }
+  }
+  const entityDef = index.getEntityType(entityTypeName);
+  if (!entityDef) {
+    throw new Error(`Unknown entity type "${entityTypeName}"`);
+  }
+  const builder = new FilterBuilderImpl(entityTypeName, entityDef, index, EMPTY_PATH);
+  Object.freeze(builder);
+  if (!byEntity) {
+    byEntity = new Map<string, FilterBuilderImpl>();
+    rootBuilderCache.set(index, byEntity);
+  }
+  byEntity.set(entityTypeName, builder);
   return builder;
 }
 
@@ -478,7 +583,7 @@ export function createFilterBuilder<
   entityTypeName: string,
   index: SchemaIndex,
 ): FilterBuilder<TModel, TEntityName> {
-  return createFilterBuilderInternal<TModel, TEntityName>(entityTypeName, index, []);
+  return getOrCreateRootBuilder(entityTypeName, index) as unknown as FilterBuilder<TModel, TEntityName>;
 }
 
 // ============================================================================
@@ -493,10 +598,12 @@ function formatQualifiedPath(
   path: readonly string[],
   enclosingLambdaVar: string | undefined,
 ): string {
-  if (path.length === 0) {
+  const len = path.length;
+  if (len === 0) {
     throw new Error('Filter clause/lambda path cannot be empty');
   }
-  return enclosingLambdaVar ? `${enclosingLambdaVar}/${path.join('/')}` : path.join('/');
+  const joined = len === 1 ? path[0]! : path.join('/');
+  return enclosingLambdaVar ? `${enclosingLambdaVar}/${joined}` : joined;
 }
 
 function serializeClause(
@@ -523,7 +630,18 @@ function serializeClause(
       const itemRef: TypeRef = node.propType.collection
         ? { ...node.propType, collection: false }
         : node.propType;
-      const formattedItems = node.value.map((item) => formatUrlLiteral(item, itemRef, index));
+      const arr = node.value;
+      const len = arr.length;
+      if (len === 0) {
+        return `${fieldPath} in ()`;
+      }
+      if (len === 1) {
+        return `${fieldPath} in (${formatUrlLiteral(arr[0], itemRef, index)})`;
+      }
+      const formattedItems = new Array<string>(len);
+      for (let i = 0; i < len; i++) {
+        formattedItems[i] = formatUrlLiteral(arr[i], itemRef, index);
+      }
       return `${fieldPath} in (${formattedItems.join(',')})`;
     }
     case 'contains':
@@ -554,27 +672,44 @@ function serializeNode(
     }
 
     case 'logical': {
-      const parts: Array<{ readonly text: string; readonly isLogical: boolean; readonly op?: 'and' | 'or' }> = [];
-      for (const child of node.nodes) {
+      const children = node.nodes;
+      const len = children.length;
+      let count = 0;
+      let firstText = '';
+      let firstChild: FilterNode | undefined;
+      let out = '';
+
+      for (let i = 0; i < len; i++) {
+        const child = children[i]!;
         const text = serializeNode(child, index, ctx, enclosingLambdaVar);
         if (!text) {
           continue;
         }
-        parts.push({
-          text,
-          isLogical: child.kind === 'logical',
-          ...(child.kind === 'logical' ? { op: child.op } : {}),
-        });
+        if (count === 0) {
+          firstText = text;
+          firstChild = child;
+          count = 1;
+        } else if (count === 1) {
+          const left =
+            firstChild!.kind === 'logical' && firstChild!.op !== node.op
+              ? `(${firstText})`
+              : firstText;
+          const right =
+            child.kind === 'logical' && child.op !== node.op ? `(${text})` : text;
+          out = `${left} ${node.op} ${right}`;
+          count = 2;
+        } else {
+          const next =
+            child.kind === 'logical' && child.op !== node.op ? `(${text})` : text;
+          out = `${out} ${node.op} ${next}`;
+          count++;
+        }
       }
-      if (parts.length === 0) {
+
+      if (count === 0) {
         return '';
       }
-      if (parts.length === 1) {
-        return parts[0]!.text;
-      }
-      return parts
-        .map((part) => (part.isLogical && part.op !== node.op ? `(${part.text})` : part.text))
-        .join(` ${node.op} `);
+      return count === 1 ? firstText : out;
     }
 
     case 'lambda': {

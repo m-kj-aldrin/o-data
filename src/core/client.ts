@@ -8,7 +8,7 @@ import {
   type ResolveBatchOutput,
 } from './batch.js';
 import { resolveDialect, type DialectInput, type ResolvedDialectConfig } from './dialect.js';
-import { DirectExecutor, type OperationContext } from './operation.js';
+import { DirectExecutor, registerImmutableContext, type OperationContext } from './operation.js';
 import { normalizePath } from './query.js';
 import {
   createResourceRoot,
@@ -72,6 +72,7 @@ export class OdataClient<TModel extends ServiceModel> {
       defaultHeaders,
       transport,
     };
+    registerImmutableContext(this.context);
 
     const executor = new DirectExecutor(this.context);
     this.root = createResourceRoot<TModel, 'direct'>(schema, executor);

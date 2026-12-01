@@ -72,22 +72,26 @@ export type ResponseParseSpec = ResponseParseKind | ResponseParseSpecObject;
 // Internal Helpers
 // ============================================================================
 
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+function isNullBodyStatus(status: number): boolean {
+  return status === 204 || status === 304 || status === 101 || status === 205;
+}
+
+function isBlankString(text: string): boolean {
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    if (text.charCodeAt(i) > 32) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isAnnotationKey(key: string): boolean {
-  return key.startsWith('@') || key.includes('@');
-}
-
-function normalizeParseSpec(spec: ResponseParseSpec): ResponseParseSpecObject {
-  return typeof spec === 'string' ? { kind: spec } : spec;
-}
-
 async function safeReadText(response: Response): Promise<string> {
-  if (NULL_BODY_STATUSES.has(response.status) || response.body === null) {
+  if (isNullBodyStatus(response.status) || response.body === null) {
     return '';
   }
   try {
@@ -115,20 +119,21 @@ function extractErrorMessage(value: unknown): string | undefined {
   return undefined;
 }
 
-function buildFailureFromResponse(
-  response: Response,
+function buildFailureFromParts(
+  status: number,
+  statusText: string,
+  headers: Headers,
   rawText: string,
   fallbackMessage?: string,
 ): ODataFailure {
-  const defaultMsg = fallbackMessage ?? (response.statusText || `HTTP ${response.status}`);
-  const trimmed = rawText.trim();
+  const defaultMsg = fallbackMessage ?? (statusText || `HTTP ${status}`);
 
-  if (trimmed.length === 0) {
+  if (isBlankString(rawText)) {
     return {
       ok: false,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       error: {
         message: defaultMsg,
         raw: rawText,
@@ -140,11 +145,11 @@ function buildFailureFromResponse(
   if (!parsedResult.ok) {
     return {
       ok: false,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       error: {
-        message: fallbackMessage ?? trimmed,
+        message: fallbackMessage ?? rawText.trim(),
         raw: rawText,
       },
     };
@@ -169,9 +174,9 @@ function buildFailureFromResponse(
 
       return {
         ok: false,
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
+        status,
+        statusText,
+        headers,
         error: {
           ...(code !== undefined ? { code } : {}),
           message,
@@ -193,9 +198,9 @@ function buildFailureFromResponse(
 
       return {
         ok: false,
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
+        status,
+        statusText,
+        headers,
         error: {
           code,
           message,
@@ -214,9 +219,9 @@ function buildFailureFromResponse(
 
     return {
       ok: false,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       error: {
         ...(code !== undefined ? { code } : {}),
         message,
@@ -229,13 +234,13 @@ function buildFailureFromResponse(
   }
 
   const primitiveMessage =
-    typeof parsed === 'string' && parsed.trim().length > 0 ? parsed.trim() : defaultMsg;
+    typeof parsed === 'string' && !isBlankString(parsed) ? parsed.trim() : defaultMsg;
 
   return {
     ok: false,
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
+    status,
+    statusText,
+    headers,
     error: {
       message: primitiveMessage,
       raw: parsed,
@@ -243,42 +248,101 @@ function buildFailureFromResponse(
   };
 }
 
+function setCleanProp(clean: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(clean, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    clean[key] = value;
+  }
+}
+
+function cloneRecordPrefix(
+  source: Record<string, unknown>,
+  stopAtKey: string,
+): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const prevKey in source) {
+    if (prevKey === stopAtKey) {
+      break;
+    }
+    setCleanProp(clean, prevKey, source[prevKey]);
+  }
+  return clean;
+}
+
 function stripAnnotationsRecursive(
   value: unknown,
   rawMeta: Record<string, unknown>,
   pathPrefix: string,
 ): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item, idx) =>
-      stripAnnotationsRecursive(item, rawMeta, `${pathPrefix}[${idx}]`),
-    );
-  }
-
-  if (!isPlainRecord(value)) {
+  if (typeof value !== 'object' || value === null) {
     return value;
   }
 
-  const clean: Record<string, unknown> = {};
-  for (const [key, propVal] of Object.entries(value)) {
-    if (isAnnotationKey(key)) {
+  if (Array.isArray(value)) {
+    const len = value.length;
+    let cleanArr: unknown[] | undefined;
+    for (let i = 0; i < len; i++) {
+      const item = value[i];
+      let nextItem = item;
+      if (typeof item === 'object' && item !== null) {
+        nextItem = stripAnnotationsRecursive(item, rawMeta, `${pathPrefix}[${i}]`);
+      }
+      if (cleanArr) {
+        cleanArr[i] = nextItem;
+      } else if (nextItem !== item) {
+        cleanArr = value.slice(0, i);
+        cleanArr.length = len;
+        cleanArr[i] = nextItem;
+      }
+    }
+    return cleanArr ?? value;
+  }
+
+  const record = value as Record<string, unknown>;
+  let clean: Record<string, unknown> | undefined;
+
+  for (const key in record) {
+    const propVal = record[key];
+    if (key.indexOf('@') !== -1) {
+      if (!clean) {
+        clean = cloneRecordPrefix(record, key);
+      }
       const metaKey = pathPrefix ? `${pathPrefix}.${key}` : key;
       rawMeta[metaKey] = propVal;
-    } else {
+      continue;
+    }
+
+    let nextVal = propVal;
+    if (typeof propVal === 'object' && propVal !== null) {
       const nextPrefix = pathPrefix ? `${pathPrefix}.${key}` : key;
-      clean[key] = stripAnnotationsRecursive(propVal, rawMeta, nextPrefix);
+      nextVal = stripAnnotationsRecursive(propVal, rawMeta, nextPrefix);
+    }
+
+    if (clean) {
+      setCleanProp(clean, key, nextVal);
+    } else if (nextVal !== propVal) {
+      clean = cloneRecordPrefix(record, key);
+      setCleanProp(clean, key, nextVal);
     }
   }
-  return clean;
+
+  return clean ?? record;
 }
 
 function extractTopLevelMeta(
   record: Record<string, unknown> | undefined,
-  response: Response,
+  headers: Headers,
   rawMeta: Record<string, unknown>,
+  scanBodyAnnotations: boolean,
 ): ODataMeta {
-  const headerEtag = response.headers.get('etag') ?? undefined;
-  const headerId =
-    response.headers.get('odata-entityid') ?? response.headers.get('location') ?? undefined;
+  const headerEtag = headers.get('etag') ?? undefined;
+  const headerId = headers.get('odata-entityid') ?? headers.get('location') ?? undefined;
 
   let context: string | undefined;
   let count: number | undefined;
@@ -286,11 +350,12 @@ function extractTopLevelMeta(
   let bodyEtag: string | undefined;
   let bodyId: string | undefined;
 
-  if (record) {
-    for (const [key, value] of Object.entries(record)) {
-      if (!isAnnotationKey(key)) {
+  if (record && scanBodyAnnotations) {
+    for (const key in record) {
+      if (key.indexOf('@') === -1) {
         continue;
       }
+      const value = record[key];
       rawMeta[key] = value;
       if (key === '@odata.context' && typeof value === 'string') {
         context = value;
@@ -324,47 +389,35 @@ function extractTopLevelMeta(
 // ============================================================================
 
 /**
- * Parses a Web Fetch `Response` into a strict `ODataResult<TData>` discriminated union.
- * Checks `response.ok` first, parses errors safely without throwing `SyntaxError`,
- * strips `@odata.*` / `@*` annotations into `meta.raw`, and attaches `next()` when
- * `@odata.nextLink` and `nextBuilder` are present on collection responses.
+ * @internal Synchronous OData response parser operating on pre-read response parts.
+ * Used directly by `parseODataResponse` and `$batch` inner part parsing.
  */
-export async function parseODataResponse<TData = unknown>(
-  response: Response,
+export function parseODataResponseFromText<TData = unknown>(
+  status: number,
+  statusText: string,
+  headers: Headers,
+  rawText: string,
   spec: ResponseParseSpec,
   nextBuilder?: NextPageBuilder,
-): Promise<ODataResult<TData>> {
-  const parsedSpec = normalizeParseSpec(spec);
+): ODataResult<TData> {
+  const specKind = typeof spec === 'string' ? spec : spec.kind;
+  const expectEmpty = typeof spec === 'string' ? false : Boolean(spec.expectEmpty);
 
-  // Check response.ok FIRST on every path (allowing 304 Not Modified empty success status)
-  if (!response.ok && response.status !== 304) {
-    const rawText = await safeReadText(response);
-    return buildFailureFromResponse(response, rawText);
+  const isSuccessStatus = (status >= 200 && status < 300) || status === 304;
+  if (!isSuccessStatus) {
+    return buildFailureFromParts(status, statusText, headers, rawText);
   }
 
   const rawMeta: Record<string, unknown> = {};
 
-  // Handle null-body success statuses (204, 304, etc.) cleanly without touching body
-  if (NULL_BODY_STATUSES.has(response.status)) {
-    const meta = extractTopLevelMeta(undefined, response, rawMeta);
+  // Handle null-body or blank success statuses cleanly
+  if (isNullBodyStatus(status) || isBlankString(rawText)) {
+    const meta = extractTopLevelMeta(undefined, headers, rawMeta, false);
     return {
       ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-      data: undefined as TData,
-      meta,
-    };
-  }
-
-  const rawText = await safeReadText(response);
-  if (rawText.trim().length === 0) {
-    const meta = extractTopLevelMeta(undefined, response, rawMeta);
-    return {
-      ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       data: undefined as TData,
       meta,
     };
@@ -372,40 +425,43 @@ export async function parseODataResponse<TData = unknown>(
 
   const jsonResult = tryParseJson(rawText);
   if (!jsonResult.ok) {
-    if (parsedSpec.kind === 'void' || parsedSpec.expectEmpty) {
-      const meta = extractTopLevelMeta(undefined, response, rawMeta);
+    if (specKind === 'void' || expectEmpty) {
+      const meta = extractTopLevelMeta(undefined, headers, rawMeta, false);
       return {
         ok: true,
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
+        status,
+        statusText,
+        headers,
         data: undefined as TData,
         meta,
       };
     }
-    return buildFailureFromResponse(
-      response,
+    return buildFailureFromParts(
+      status,
+      statusText,
+      headers,
       rawText,
-      `Failed to parse OData JSON response (HTTP ${response.status})`,
+      `Failed to parse OData JSON response (HTTP ${status})`,
     );
   }
 
+  const hasAnyAt = rawText.indexOf('@') !== -1;
   const parsed = jsonResult.value;
   const topRecord = isPlainRecord(parsed) ? parsed : undefined;
-  const meta = extractTopLevelMeta(topRecord, response, rawMeta);
+  const meta = extractTopLevelMeta(topRecord, headers, rawMeta, hasAnyAt);
 
-  if (parsedSpec.kind === 'void' || parsedSpec.expectEmpty) {
+  if (specKind === 'void' || expectEmpty) {
     return {
       ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       data: undefined as TData,
       meta,
     };
   }
 
-  if (parsedSpec.kind === 'collection') {
+  if (specKind === 'collection') {
     let rawItems: unknown[];
     if (topRecord && Array.isArray(topRecord['value'])) {
       rawItems = topRecord['value'];
@@ -414,9 +470,9 @@ export async function parseODataResponse<TData = unknown>(
     } else {
       return {
         ok: false,
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
+        status,
+        statusText,
+        headers,
         error: {
           message: 'Expected OData collection response with a "value" array',
           raw: parsed,
@@ -424,17 +480,24 @@ export async function parseODataResponse<TData = unknown>(
       };
     }
 
-    const strippedItems = rawItems.map((item, idx) =>
-      stripAnnotationsRecursive(item, rawMeta, `value[${idx}]`),
-    );
+    let strippedItems: unknown[];
+    if (!hasAnyAt) {
+      strippedItems = rawItems;
+    } else {
+      const len = rawItems.length;
+      strippedItems = new Array<unknown>(len);
+      for (let i = 0; i < len; i++) {
+        strippedItems[i] = stripAnnotationsRecursive(rawItems[i], rawMeta, `value[${i}]`);
+      }
+    }
 
     const result: ODataSuccess<TData> & {
       next?: NextPageFetcher;
     } = {
       ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       data: strippedItems as TData,
       meta,
     };
@@ -446,25 +509,26 @@ export async function parseODataResponse<TData = unknown>(
     return result;
   }
 
-  if (parsedSpec.kind === 'operation-value') {
+  if (specKind === 'operation-value') {
     if (topRecord && 'value' in topRecord) {
-      const strippedValue = stripAnnotationsRecursive(topRecord['value'], rawMeta, 'value');
+      const val = topRecord['value'];
+      const strippedValue = hasAnyAt ? stripAnnotationsRecursive(val, rawMeta, 'value') : val;
       return {
         ok: true,
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
+        status,
+        statusText,
+        headers,
         data: strippedValue as TData,
         meta,
       };
     }
 
-    const strippedValue = stripAnnotationsRecursive(parsed, rawMeta, '');
+    const strippedValue = hasAnyAt ? stripAnnotationsRecursive(parsed, rawMeta, '') : parsed;
     return {
       ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       data: strippedValue as TData,
       meta,
     };
@@ -474,23 +538,45 @@ export async function parseODataResponse<TData = unknown>(
   if (parsed === null || (topRecord && topRecord['@odata.null'] === true)) {
     return {
       ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
+      status,
+      statusText,
+      headers,
       data: null as TData,
       meta,
     };
   }
 
-  const stripped = stripAnnotationsRecursive(parsed, rawMeta, '');
+  const stripped = hasAnyAt ? stripAnnotationsRecursive(parsed, rawMeta, '') : parsed;
   return {
     ok: true,
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
+    status,
+    statusText,
+    headers,
     data: stripped as TData,
     meta,
   };
+}
+
+/**
+ * Parses a Web Fetch `Response` into a strict `ODataResult<TData>` discriminated union.
+ * Checks `response.ok` first, parses errors safely without throwing `SyntaxError`,
+ * strips `@odata.*` / `@*` annotations into `meta.raw`, and attaches `next()` when
+ * `@odata.nextLink` and `nextBuilder` are present on collection responses.
+ */
+export async function parseODataResponse<TData = unknown>(
+  response: Response,
+  spec: ResponseParseSpec,
+  nextBuilder?: NextPageBuilder,
+): Promise<ODataResult<TData>> {
+  const rawText = await safeReadText(response);
+  return parseODataResponseFromText<TData>(
+    response.status,
+    response.statusText,
+    response.headers,
+    rawText,
+    spec,
+    nextBuilder,
+  );
 }
 
 /**

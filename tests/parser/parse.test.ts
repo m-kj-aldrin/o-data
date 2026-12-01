@@ -355,7 +355,54 @@ describe('Pass 1: parseCsdl', () => {
 
   test('throws clear diagnostic errors on empty or malformed XML', () => {
     expect(() => parseCsdl('')).toThrow(/empty/i);
+    expect(() => parseCsdl('   \n\t ')).toThrow(/empty/i);
     expect(() => parseCsdl('<Schema><Broken')).toThrow(/Invalid CSDL XML/);
     expect(() => parseCsdl('<Edmx><DataServices /></Edmx>')).toThrow(/No <Schema>/);
+    expect(() => parseCsdl('<Schema Namespace="A"><EntityType Name="B" /></Wrong>')).toThrow(
+      /Invalid CSDL XML.*does not match/,
+    );
+    expect(() => parseCsdl('<Schema Namespace="A" Namespace="B" />')).toThrow(
+      /Invalid CSDL XML.*Duplicate attribute/,
+    );
+    expect(() => parseCsdl('<Schema Namespace="A"><!-- unclosed')).toThrow(
+      /Invalid CSDL XML.*Unterminated XML comment/,
+    );
+    expect(() => parseCsdl('<Schema Namespace="A"><!-- a--b --></Schema>')).toThrow(
+      /Invalid CSDL XML.*--/,
+    );
+    expect(() => parseCsdl('<Schema Namespace="A" /><Schema Namespace="B" />')).toThrow(
+      /Invalid CSDL XML.*Multiple root/,
+    );
+    expect(() => parseCsdl('<Schema Namespace="A"><EntityType Name="B">')).toThrow(
+      /Invalid CSDL XML.*Unclosed XML tag/,
+    );
+  });
+
+  test('handles UTF-8 BOM, bare <Schema> root, comments, CDATA, and XML entities in attributes', () => {
+    const bareXml = `\uFEFF<?xml version="1.0" encoding="utf-8"?>
+<!-- leading comment -->
+<Schema Namespace="Bare.Ns" Alias="b" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+  <EntityType Name="Item">
+    <Key><PropertyRef Name="id" /></Key>
+    <Property Name="id" Type="Edm.String" Nullable="false" />
+    <Property Name="quote&amp;apos" Type="Edm.String" />
+    <Annotation Term="Org.OData.Core.V1.Description">
+      <String><![CDATA[Some <raw> & text]]></String>
+    </Annotation>
+  </EntityType>
+  <EntityContainer Name="C">
+    <EntitySet Name="items" EntityType="b.Item" />
+  </EntityContainer>
+</Schema>`;
+
+    const model = parseCsdl(bareXml);
+    expect(model.namespace).toBe('Bare.Ns');
+    expect(model.alias).toBe('b');
+    expect(model.entityTypes['Bare.Ns.Item']?.properties['quote&apos']).toEqual({
+      kind: 'primitive',
+      type: 'Edm.String',
+      nullable: true,
+    });
+    expect(model.entitySets['items']?.entityType).toBe('Bare.Ns.Item');
   });
 });

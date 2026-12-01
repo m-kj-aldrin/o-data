@@ -404,4 +404,67 @@ describe('Pass 3: finalizeCsdlModel', () => {
       }),
     ).toThrow(/missing complex type "Broken\.Ns\.MissingComplex"/i);
   });
+
+  test('preserves CSDL parameter declaration order on finalized actions and functions', () => {
+    const model: CsdlModel = {
+      namespace: 'Order.Ns',
+      schemas: [{ namespace: 'Order.Ns' }],
+      enums: {},
+      complexTypes: {},
+      entityTypes: {
+        'Order.Ns.Person': {
+          name: 'Person',
+          namespace: 'Order.Ns',
+          fqn: 'Order.Ns.Person',
+          abstract: false,
+          keys: [{ name: 'UserName', type: { kind: 'primitive', type: 'Edm.String' } }],
+          properties: {
+            UserName: { kind: 'primitive', type: 'Edm.String' },
+          },
+          navigations: {},
+        },
+      },
+      entitySets: {
+        People: { name: 'People', entityType: 'Order.Ns.Person', navigationBindings: {} },
+      },
+      singletons: {},
+      actions: [
+        {
+          kind: 'action',
+          name: 'ShareTrip',
+          namespace: 'Order.Ns',
+          fqn: 'Order.Ns.ShareTrip',
+          isBound: true,
+          bindingParameterName: 'person',
+          bindingEntityType: 'Order.Ns.Person',
+          bindingCollection: false,
+          parameters: {
+            userName: { kind: 'primitive', type: 'Edm.String' },
+            tripId: { kind: 'primitive', type: 'Edm.Int32' },
+          },
+        },
+      ],
+      functions: [
+        {
+          kind: 'function',
+          name: 'Lookup',
+          namespace: 'Order.Ns',
+          fqn: 'Order.Ns.Lookup',
+          isBound: false,
+          bindingCollection: false,
+          parameters: {
+            zeta: { kind: 'primitive', type: 'Edm.String' },
+            alpha: { kind: 'primitive', type: 'Edm.Int32' },
+          },
+          returnType: { kind: 'primitive', type: 'Edm.Boolean' },
+        },
+      ],
+      actionImports: {},
+      functionImports: { Lookup: 'Order.Ns.Lookup' },
+    };
+
+    const finalized = finalizeCsdlModel(model);
+    expect(Object.keys(finalized.runtime.actions[0]!.parameters)).toEqual(['userName', 'tripId']);
+    expect(Object.keys(finalized.runtime.functions[0]!.parameters)).toEqual(['zeta', 'alpha']);
+  });
 });

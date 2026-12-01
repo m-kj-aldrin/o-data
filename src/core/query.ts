@@ -217,27 +217,39 @@ export type UpdateResult<
  * corruption inside query strings.
  */
 export function normalizePath(baseUrl: string, ...segments: readonly string[]): string {
-  const hasLeadingSlash = baseUrl.startsWith('/');
-  let result = baseUrl.replace(/\/+$/, '');
-  if (result === '' && hasLeadingSlash) {
-    result = '/';
+  const baseLen = baseUrl.length;
+  const hasLeadingSlash = baseLen > 0 && baseUrl.charCodeAt(0) === 47;
+  let baseEnd = baseLen;
+  while (baseEnd > 0 && baseUrl.charCodeAt(baseEnd - 1) === 47) {
+    baseEnd--;
   }
+  let result = baseEnd === 0 ? (hasLeadingSlash ? '/' : '') : baseEnd === baseLen ? baseUrl : baseUrl.slice(0, baseEnd);
 
-  for (const rawSeg of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const rawSeg = segments[i];
     if (!rawSeg) {
       continue;
     }
-    if (rawSeg.startsWith('?')) {
+    const segLen = rawSeg.length;
+    if (rawSeg.charCodeAt(0) === 63 /* '?' */) {
       result += rawSeg;
       continue;
     }
 
     const qIdx = rawSeg.indexOf('?');
-    const pathPart = qIdx >= 0 ? rawSeg.slice(0, qIdx) : rawSeg;
-    const queryPart = qIdx >= 0 ? rawSeg.slice(qIdx) : '';
-    const cleanPath = pathPart.replace(/^\/+/, '').replace(/\/+$/, '');
+    const pathEndLimit = qIdx >= 0 ? qIdx : segLen;
+    let pStart = 0;
+    while (pStart < pathEndLimit && rawSeg.charCodeAt(pStart) === 47) {
+      pStart++;
+    }
+    let pEnd = pathEndLimit;
+    while (pEnd > pStart && rawSeg.charCodeAt(pEnd - 1) === 47) {
+      pEnd--;
+    }
 
-    if (cleanPath.length > 0) {
+    if (pEnd > pStart) {
+      const cleanPath =
+        pStart === 0 && pEnd === segLen ? rawSeg : rawSeg.slice(pStart, pEnd);
       if (result === '/') {
         result = `/${cleanPath}`;
       } else if (result.length > 0) {
@@ -247,8 +259,8 @@ export function normalizePath(baseUrl: string, ...segments: readonly string[]): 
       }
     }
 
-    if (queryPart.length > 0) {
-      result += queryPart;
+    if (qIdx >= 0) {
+      result += rawSeg.slice(qIdx);
     }
   }
 
@@ -341,16 +353,22 @@ function serializeOrderBy(
     return undefined;
   }
 
-  const clauses: readonly (readonly [string, OrderDirection?])[] = Array.isArray(orderby[0])
-    ? (orderby as readonly (readonly [string, OrderDirection?])[])
-    : [orderby as readonly [string, OrderDirection?]];
-
-  if (clauses.length === 0) {
-    return undefined;
+  if (!Array.isArray(orderby[0])) {
+    const single = orderby as readonly [string, OrderDirection?];
+    const prop = single[0];
+    const dir = single[1] ?? 'asc';
+    if (!prop) {
+      throw new Error('Invalid $orderby clause: property name cannot be empty');
+    }
+    if (dir !== 'asc' && dir !== 'desc') {
+      throw new Error(`Invalid $orderby direction "${String(dir)}" for "${prop}"`);
+    }
+    return `${prop} ${dir}`;
   }
 
-  const parts: string[] = [];
-  for (const clause of clauses) {
+  const clauses = orderby as readonly (readonly [string, OrderDirection?])[];
+  if (clauses.length === 1) {
+    const clause = clauses[0]!;
     const prop = clause[0];
     const dir = clause[1] ?? 'asc';
     if (!prop) {
@@ -359,7 +377,21 @@ function serializeOrderBy(
     if (dir !== 'asc' && dir !== 'desc') {
       throw new Error(`Invalid $orderby direction "${String(dir)}" for "${prop}"`);
     }
-    parts.push(`${prop} ${dir}`);
+    return `${prop} ${dir}`;
+  }
+
+  const parts: string[] = new Array<string>(clauses.length);
+  for (let i = 0; i < clauses.length; i++) {
+    const clause = clauses[i]!;
+    const prop = clause[0];
+    const dir = clause[1] ?? 'asc';
+    if (!prop) {
+      throw new Error('Invalid $orderby clause: property name cannot be empty');
+    }
+    if (dir !== 'asc' && dir !== 'desc') {
+      throw new Error(`Invalid $orderby direction "${String(dir)}" for "${prop}"`);
+    }
+    parts[i] = `${prop} ${dir}`;
   }
 
   return parts.join(',');
@@ -383,7 +415,8 @@ function serializeQueryParts(
 
   if (query.expand) {
     const expandClauses: string[] = [];
-    for (const [navName, subQuery] of Object.entries(query.expand)) {
+    for (const navName in query.expand) {
+      const subQuery = query.expand[navName];
       if (subQuery === undefined || subQuery === false) {
         continue;
       }

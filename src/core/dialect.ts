@@ -7,7 +7,7 @@ export type DialectPreset = 'odata-4.01' | 'odata-4.0' | 'dynamics';
 export type DialectConfig = {
   odataVersion: '4.0' | '4.01';
   odataMaxVersion?: '4.0' | '4.01';
-  batchPathMode: 'service-relative' | 'host-relative';
+  batchPathMode: 'service-relative' | 'host-relative' | 'absolute';
   nullNavMode: 'patch-null' | 'delete-ref';
   defaultHeaders?: Record<string, string>;
 };
@@ -20,7 +20,7 @@ export type ResolvedDialectConfig = {
   readonly preset: DialectPreset;
   readonly odataVersion: '4.0' | '4.01';
   readonly odataMaxVersion: '4.0' | '4.01';
-  readonly batchPathMode: 'service-relative' | 'host-relative';
+  readonly batchPathMode: 'service-relative' | 'host-relative' | 'absolute';
   readonly nullNavMode: 'patch-null' | 'delete-ref';
   readonly defaultHeaders: Record<string, string>;
 };
@@ -54,46 +54,53 @@ const DIALECT_PRESETS: Record<
   },
 };
 
-function splitCommaSeparatedHeader(value: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
+function pushUniquePreferToken(tokens: string[], rawToken: string): void {
+  const token = rawToken.trim();
+  if (token.length === 0) {
+    return;
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === token) {
+      return;
+    }
+  }
+  tokens.push(token);
+}
+
+function appendPreferTokens(tokens: string[], value: string): void {
+  if (value.indexOf(',') === -1) {
+    pushUniquePreferToken(tokens, value);
+    return;
+  }
+
+  let tokenStart = 0;
   let inQuotes = false;
   let escaped = false;
+  const len = value.length;
 
-  for (let i = 0; i < value.length; i++) {
-    const ch = value[i]!;
+  for (let i = 0; i < len; i++) {
+    const ch = value.charCodeAt(i);
     if (escaped) {
-      current += ch;
       escaped = false;
       continue;
     }
-    if (ch === '\\' && inQuotes) {
-      current += ch;
+    if (ch === 92 /* '\\' */ && inQuotes) {
       escaped = true;
       continue;
     }
-    if (ch === '"') {
+    if (ch === 34 /* '"' */) {
       inQuotes = !inQuotes;
-      current += ch;
       continue;
     }
-    if (ch === ',' && !inQuotes) {
-      const trimmed = current.trim();
-      if (trimmed.length > 0) {
-        tokens.push(trimmed);
-      }
-      current = '';
-      continue;
+    if (ch === 44 /* ',' */ && !inQuotes) {
+      pushUniquePreferToken(tokens, value.slice(tokenStart, i));
+      tokenStart = i + 1;
     }
-    current += ch;
   }
 
-  const trimmed = current.trim();
-  if (trimmed.length > 0) {
-    tokens.push(trimmed);
+  if (tokenStart < len) {
+    pushUniquePreferToken(tokens, value.slice(tokenStart));
   }
-
-  return tokens;
 }
 
 /**
@@ -101,42 +108,54 @@ function splitCommaSeparatedHeader(value: string): string[] {
  * Multiple `Prefer` headers are merged by comma-joining rather than overwriting.
  */
 export function mergeRequestHeaders(...headerSources: HeaderSource[]): Record<string, string> {
-  const entries = new Map<string, { key: string; value: string }>();
+  const lowers: string[] = [];
+  const keys: string[] = [];
+  const vals: string[] = [];
   const preferTokens: string[] = [];
-  const seenPrefer = new Set<string>();
 
-  for (const source of headerSources) {
+  const recordHeader = (key: string, value: string): void => {
+    const lower = key.toLowerCase();
+    if (lower === 'prefer') {
+      appendPreferTokens(preferTokens, value);
+      return;
+    }
+    for (let i = 0; i < lowers.length; i++) {
+      if (lowers[i] === lower) {
+        keys[i] = key;
+        vals[i] = value;
+        return;
+      }
+    }
+    lowers.push(lower);
+    keys.push(key);
+    vals.push(value);
+  };
+
+  for (let s = 0; s < headerSources.length; s++) {
+    const source = headerSources[s];
     if (!source) {
       continue;
     }
-
-    const pairs: Iterable<[string, string | undefined]> =
-      source instanceof Headers ? source.entries() : Object.entries(source);
-
-    for (const [key, value] of pairs) {
-      if (value === undefined) {
-        continue;
+    if (source instanceof Headers) {
+      for (const [key, value] of source.entries()) {
+        recordHeader(key, value);
       }
-      const lower = key.toLowerCase();
-      if (lower === 'prefer') {
-        for (const token of splitCommaSeparatedHeader(value)) {
-          if (!seenPrefer.has(token)) {
-            seenPrefer.add(token);
-            preferTokens.push(token);
-          }
+    } else {
+      for (const key in source) {
+        const value = source[key];
+        if (value !== undefined) {
+          recordHeader(key, value);
         }
-      } else {
-        entries.set(lower, { key, value });
       }
     }
   }
 
   const merged: Record<string, string> = {};
-  for (const { key, value } of entries.values()) {
-    merged[key] = value;
+  for (let i = 0; i < keys.length; i++) {
+    merged[keys[i]!] = vals[i]!;
   }
   if (preferTokens.length > 0) {
-    merged['Prefer'] = preferTokens.join(', ');
+    merged['Prefer'] = preferTokens.length === 1 ? preferTokens[0]! : preferTokens.join(', ');
   }
 
   return merged;

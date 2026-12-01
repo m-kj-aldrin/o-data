@@ -587,6 +587,20 @@ describe('$batch Content-ID integrity, changesets, dialects & follow-ups', () =>
       expect(dynParsed.parts[0]!.url).toBe('/api/data/v9.0/contacts?$top=5');
       expect(dynParsed.parts[1]!.url).toBe('/api/data/v9.0/WhoAmI()');
     }
+
+    const absClient = createClient(transport, {
+      preset: 'odata-4.0',
+      batchPathMode: 'absolute',
+    });
+    const absReq = absClient.buildBatchRequest((b) => ({
+      q: b.entitysets('contacts').query({ top: 5 }),
+      fn: b.function('WhoAmI'),
+    }));
+    const absParsed = await parseMultipartBatchRequest(absReq);
+    if (absParsed.parts[0]!.kind === 'request' && absParsed.parts[1]!.kind === 'request') {
+      expect(absParsed.parts[0]!.url).toBe('https://api.example.com/api/data/v9.0/contacts?$top=5');
+      expect(absParsed.parts[1]!.url).toBe('https://api.example.com/api/data/v9.0/WhoAmI()');
+    }
   });
 
   it('includes followUpOperations (odata-4.0 delete-ref) in same changeset without shifting Content-IDs or mapping extra handles', async () => {

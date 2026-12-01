@@ -110,6 +110,14 @@ describe('resolveDialect (Decision 7)', () => {
       'OData-MaxVersion': '4.0',
       Prefer: 'odata.include-annotations="*"',
     });
+
+    const abs = resolveDialect({
+      preset: 'odata-4.0',
+      batchPathMode: 'absolute',
+    });
+    expect(abs.preset).toBe('odata-4.0');
+    expect(abs.odataVersion).toBe('4.0');
+    expect(abs.batchPathMode).toBe('absolute');
   });
 });
 

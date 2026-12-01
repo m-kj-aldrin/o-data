@@ -8,7 +8,10 @@ import type {
 } from '../schema/types.js';
 import { formatKeySegment } from './codec.js';
 import type { ExecReturn, Executor, Operation } from './operation.js';
-import { createNextPageBuilder } from './operation.js';
+import {
+  createNextPageBuilder,
+  getDefaultNextPageBuilder,
+} from './operation.js';
 import {
   isBatchRef,
   resolveEntityRefToODataId,
@@ -172,6 +175,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 const OPTION_KEYS = new Set(['headers', 'signal', 'prefer']);
 
+function hasAnyOwnKey(record: Readonly<Record<string, unknown>>): boolean {
+  for (const _ in record) {
+    return true;
+  }
+  return false;
+}
+
 function disambiguateOperationArgs(
   opDef: RuntimeOperationDef,
   arg1?: unknown,
@@ -186,24 +196,26 @@ function disambiguateOperationArgs(
       options: arg2,
     };
   }
-  if (arg1 === undefined) {
-    return { params: undefined, options: undefined };
-  }
-  if (!isPlainObject(arg1)) {
+  if (arg1 === undefined || !isPlainObject(arg1)) {
     return { params: undefined, options: undefined };
   }
 
   const defKeys = opDef.parameters;
-  if (Object.keys(defKeys).length === 0) {
+  if (!hasAnyOwnKey(defKeys)) {
     return { params: undefined, options: arg1 as OperationCallOptions };
   }
 
-  const argKeys = Object.keys(arg1);
-  if (argKeys.some((k) => Object.prototype.hasOwnProperty.call(defKeys, k))) {
-    return { params: arg1, options: undefined };
+  let allOptionKeys = true;
+  for (const k in arg1) {
+    if (Object.prototype.hasOwnProperty.call(defKeys, k)) {
+      return { params: arg1, options: undefined };
+    }
+    if (!OPTION_KEYS.has(k)) {
+      allOptionKeys = false;
+    }
   }
 
-  if (argKeys.every((k) => OPTION_KEYS.has(k))) {
+  if (allOptionKeys) {
     return { params: undefined, options: arg1 as OperationCallOptions };
   }
 
@@ -296,7 +308,9 @@ function executeActionOp<
   const { responseSpec, entityTypeName } = buildOperationResponseMeta(opDef, index);
   const nextBuilder =
     responseSpec === 'collection'
-      ? createNextPageBuilder(executor.context, headers)
+      ? headers
+        ? createNextPageBuilder(executor.context, headers)
+        : getDefaultNextPageBuilder(executor.context)
       : undefined;
 
   const operation: Operation<unknown, TEntityName, TResult> = {
@@ -334,7 +348,9 @@ function executeFunctionOp<
   const { responseSpec, entityTypeName } = buildOperationResponseMeta(opDef, index);
   const nextBuilder =
     responseSpec === 'collection'
-      ? createNextPageBuilder(executor.context, headers)
+      ? headers
+        ? createNextPageBuilder(executor.context, headers)
+        : getDefaultNextPageBuilder(executor.context)
       : undefined;
 
   const operation: Operation<unknown, TEntityName, TResult> = {
@@ -398,9 +414,18 @@ function resolveMutationResponseSpec(
   opOptions: MutationOperationOptions | undefined,
   headers: Record<string, string> | undefined,
 ): ResponseParseSpec {
-  const preferHeader = headers
-    ? Object.entries(headers).find(([k]) => k.toLowerCase() === 'prefer')?.[1]
-    : undefined;
+  let preferHeader: string | undefined;
+  if (headers) {
+    preferHeader = headers['Prefer'] ?? headers['prefer'];
+    if (preferHeader === undefined) {
+      for (const k in headers) {
+        if (k.toLowerCase() === 'prefer') {
+          preferHeader = headers[k];
+          break;
+        }
+      }
+    }
+  }
   const hasReturnMinimal =
     opOptions?.prefer?.return_representation === false ||
     (preferHeader !== undefined && /\breturn=minimal\b/i.test(preferHeader));
@@ -410,7 +435,7 @@ function resolveMutationResponseSpec(
 
   const hasQueryProjection =
     (query?.select !== undefined && query.select.length > 0) ||
-    (query?.expand !== undefined && Object.keys(query.expand).length > 0);
+    (query?.expand !== undefined && hasAnyOwnKey(query.expand));
   const hasReturnRep =
     opOptions?.prefer?.return_representation === true ||
     (preferHeader !== undefined && /\breturn=representation\b/i.test(preferHeader));
@@ -639,7 +664,9 @@ abstract class BaseCollectionResource<
     const qs = serializeQueryString(this.entityTypeName, query as never, this.index);
     const fullPath = qs ? normalizePath(this.path, `?${qs}`) : this.path;
     const headers = buildOperationHeaders(options);
-    const nextBuilder = createNextPageBuilder(this.executor.context, headers);
+    const nextBuilder = headers
+      ? createNextPageBuilder(this.executor.context, headers)
+      : getDefaultNextPageBuilder(this.executor.context);
 
     const operation: Operation<
       QueryResultItem<TModel, TEntityName, TQuery>[],
@@ -870,12 +897,7 @@ abstract class BaseCollectionResource<
       options,
     );
     const paramNames = params ? Object.keys(params) : [];
-    const opDef = this.index.resolveBoundFunction(
-      this.entityTypeName,
-      name,
-      true,
-      paramNames,
-    );
+    const opDef = this.index.pickOverload(overloads, paramNames);
     if (!opDef) {
       throw new Error(
         `Unknown collection-bound function "${name}" on entity type "${this.entityTypeName}"`,
@@ -1205,12 +1227,7 @@ abstract class BaseSingleResource<
       options,
     );
     const paramNames = params ? Object.keys(params) : [];
-    const opDef = this.index.resolveBoundFunction(
-      this.entityTypeName,
-      name,
-      false,
-      paramNames,
-    );
+    const opDef = this.index.pickOverload(overloads, paramNames);
     if (!opDef) {
       throw new Error(
         `Unknown entity-bound function "${name}" on entity type "${this.entityTypeName}"`,
@@ -1464,7 +1481,7 @@ export function createResourceRoot<
       options,
     );
     const paramNames = params ? Object.keys(params) : [];
-    const opDef = index.resolveUnboundFunction(name, paramNames);
+    const opDef = index.pickOverload(overloads, paramNames);
     if (!opDef) {
       throw new Error(`Unknown unbound function "${name}"`);
     }

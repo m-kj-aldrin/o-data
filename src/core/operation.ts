@@ -79,15 +79,95 @@ export interface Executor<TMode extends 'direct' | 'batch' = 'direct' | 'batch'>
 }
 
 // ============================================================================
+// Immutable Context Fast Cache & URL Helpers
+// ============================================================================
+
+interface ContextFastCache {
+  readonly baseGetHeaders: Record<string, string>;
+  readonly baseJsonHeaders: Record<string, string>;
+  readonly defaultNextBuilder: NextPageBuilder;
+}
+
+const immutableContextCache = new WeakMap<OperationContext, ContextFastCache>();
+
+function getOrCreateContextCache(context: OperationContext): ContextFastCache {
+  const baseGetHeaders = mergeRequestHeaders(
+    { Accept: 'application/json' },
+    context.dialect.defaultHeaders,
+    context.defaultHeaders,
+  );
+  const baseJsonHeaders = mergeRequestHeaders(baseGetHeaders, {
+    'Content-Type': 'application/json',
+  });
+  const cache: ContextFastCache = {
+    baseGetHeaders,
+    baseJsonHeaders,
+    defaultNextBuilder: createNextPageBuilder(context),
+  };
+  immutableContextCache.set(context, cache);
+  return cache;
+}
+
+/** @internal Marks an `OdataClient`-owned immutable `OperationContext` so per-request headers and nextBuilder are cached. */
+export function registerImmutableContext(context: OperationContext): void {
+  if (!immutableContextCache.has(context)) {
+    getOrCreateContextCache(context);
+  }
+}
+
+/** @internal Returns a cached default `NextPageBuilder` for registered immutable contexts, or creates one. */
+export function getDefaultNextPageBuilder(context: OperationContext): NextPageBuilder {
+  const cached = immutableContextCache.get(context);
+  return cached ? cached.defaultNextBuilder : createNextPageBuilder(context);
+}
+
+/** @internal Fast case-insensitive prefix check for `http://` or `https://`. */
+export function isHttpUrl(value: string): boolean {
+  const len = value.length;
+  if (len < 7) {
+    return false;
+  }
+  const c0 = value.charCodeAt(0);
+  if (c0 !== 104 && c0 !== 72 /* h / H */) {
+    return false;
+  }
+  const c1 = value.charCodeAt(1);
+  if (c1 !== 116 && c1 !== 84 /* t / T */) {
+    return false;
+  }
+  const c2 = value.charCodeAt(2);
+  if (c2 !== 116 && c2 !== 84 /* t / T */) {
+    return false;
+  }
+  const c3 = value.charCodeAt(3);
+  if (c3 !== 112 && c3 !== 80 /* p / P */) {
+    return false;
+  }
+  const c4 = value.charCodeAt(4);
+  if (c4 === 58 /* : */) {
+    return value.charCodeAt(5) === 47 && value.charCodeAt(6) === 47;
+  }
+  if (c4 === 115 || c4 === 83 /* s / S */) {
+    return (
+      len >= 8 &&
+      value.charCodeAt(5) === 58 &&
+      value.charCodeAt(6) === 47 &&
+      value.charCodeAt(7) === 47
+    );
+  }
+  return false;
+}
+
+// ============================================================================
 // Request Construction & Next-Page Builder
 // ============================================================================
 
 function resolveAbsoluteOrServiceUrl(baseUrl: string, targetPath: string): string {
-  if (/^https?:\/\//i.test(targetPath)) {
+  if (isHttpUrl(targetPath)) {
     return targetPath;
   }
-  if (targetPath.startsWith('/')) {
-    if (/^https?:\/\//i.test(baseUrl)) {
+  if (targetPath.charCodeAt(0) === 47 /* '/' */) {
+    if (isHttpUrl(baseUrl)) {
       return new URL(targetPath, baseUrl).toString();
     }
     return targetPath;
@@ -106,13 +186,20 @@ export function buildOperationRequest(
   const url = resolveAbsoluteOrServiceUrl(context.baseUrl, operation.path);
   const hasJsonBody = operation.body !== undefined && operation.method !== 'GET';
 
-  const headers = mergeRequestHeaders(
-    { Accept: 'application/json' },
-    context.dialect.defaultHeaders,
-    context.defaultHeaders,
-    hasJsonBody ? { 'Content-Type': 'application/json' } : undefined,
-    operation.headers,
-  );
+  const cached = immutableContextCache.get(context);
+  let headers: Record<string, string>;
+  if (cached) {
+    const base = hasJsonBody ? cached.baseJsonHeaders : cached.baseGetHeaders;
+    headers = operation.headers ? mergeRequestHeaders(base, operation.headers) : base;
+  } else {
+    headers = mergeRequestHeaders(
+      { Accept: 'application/json' },
+      context.dialect.defaultHeaders,
+      context.defaultHeaders,
+      hasJsonBody ? { 'Content-Type': 'application/json' } : undefined,
+      operation.headers,
+    );
+  }
 
   const serializedBody = hasJsonBody
     ? typeof operation.body === 'string'
@@ -141,16 +228,19 @@ export function createNextPageBuilder(
   const nextBuilder: NextPageBuilder = (nextLink: string) => {
     return async (options): Promise<CollectionResult<any>> => {
       const prefer = buildPreferHeader(options?.prefer);
-      const mergedHeaders = mergeRequestHeaders(
-        inheritedHeaders,
-        prefer ? { Prefer: prefer } : undefined,
-        options?.headers,
-      );
+      const mergedHeaders =
+        inheritedHeaders || prefer || options?.headers
+          ? mergeRequestHeaders(
+              inheritedHeaders,
+              prefer ? { Prefer: prefer } : undefined,
+              options?.headers,
+            )
+          : undefined;
 
       const nextOp: Operation<any[], never, CollectionResult<any>> = {
         method: 'GET',
         path: nextLink,
-        ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+        ...(mergedHeaders && Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
         ...(options?.signal !== undefined ? { signal: options.signal } : {}),
         responseSpec: 'collection',
         requiresChangeset: false,
@@ -212,7 +302,9 @@ export class DirectExecutor implements Executor<'direct'> {
     const nextBuilder =
       operation.nextBuilder ??
       (getResponseSpecKind(operation.responseSpec) === 'collection'
-        ? createNextPageBuilder(this.context, operation.headers)
+        ? operation.headers
+          ? createNextPageBuilder(this.context, operation.headers)
+          : getDefaultNextPageBuilder(this.context)
         : undefined);
 
     const primary = await parseODataResponse<TData>(

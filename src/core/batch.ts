@@ -2,6 +2,8 @@ import type { ServiceModel, TypedSchema } from '../schema/types.js';
 import { mergeRequestHeaders } from './dialect.js';
 import {
   createNextPageBuilder,
+  getDefaultNextPageBuilder,
+  isHttpUrl,
   type BatchOperation,
   type ExecReturn,
   type Executor,
@@ -18,6 +20,7 @@ import {
 } from './query.js';
 import {
   parseODataResponse,
+  parseODataResponseFromText,
   type NextPageBuilder,
   type ODataFailure,
   type ODataMeta,
@@ -261,55 +264,117 @@ function stripAbsolutePrefix(url: string, baseUrl: string): string {
   return url;
 }
 
-function resolveBatchPartPath(path: string, context: OperationContext): string {
-  const mode = context.dialect.batchPathMode;
-  const isAbsoluteUrl = /^https?:\/\//i.test(path);
+interface BatchSerializeEnv {
+  readonly context: OperationContext;
+  readonly mode: 'service-relative' | 'host-relative' | 'absolute';
+  readonly isBaseHttp: boolean;
+  readonly basePathname: string;
+  readonly cleanBasePathname: string;
+  readonly baseGetHeaders: Record<string, string>;
+  readonly baseJsonHeaders: Record<string, string>;
+  readonly baseGetHeaderBlock: string;
+  readonly baseJsonHeaderBlock: string;
+}
+
+function formatHeaderBlock(headers: Readonly<Record<string, string>>): string {
+  let out = '';
+  for (const key in headers) {
+    out += `${key}: ${headers[key]!}${CRLF}`;
+  }
+  return out;
+}
+
+function createBatchSerializeEnv(context: OperationContext): BatchSerializeEnv {
+  const basePathname = getBasePathname(context.baseUrl);
+  const cleanBasePathname = basePathname.replace(/\/+$/, '');
+  const baseGetHeaders = mergeRequestHeaders(
+    { Accept: 'application/json' },
+    context.dialect.defaultHeaders,
+    context.defaultHeaders,
+  );
+  const baseJsonHeaders = mergeRequestHeaders(baseGetHeaders, {
+    'Content-Type': 'application/json',
+  });
+  return {
+    context,
+    mode: context.dialect.batchPathMode,
+    isBaseHttp: isHttpUrl(context.baseUrl),
+    basePathname,
+    cleanBasePathname,
+    baseGetHeaders,
+    baseJsonHeaders,
+    baseGetHeaderBlock: formatHeaderBlock(baseGetHeaders),
+    baseJsonHeaderBlock: formatHeaderBlock(baseJsonHeaders),
+  };
+}
+
+function resolveBatchPartPath(path: string, env: BatchSerializeEnv): string {
+  const mode = env.mode;
+  const isAbsUrl = isHttpUrl(path);
+
+  if (mode === 'absolute') {
+    if (isAbsUrl) {
+      return path;
+    }
+    if (path.charCodeAt(0) === 47 /* '/' */) {
+      return env.isBaseHttp ? new URL(path, env.context.baseUrl).toString() : path;
+    }
+    return normalizePath(env.context.baseUrl, path);
+  }
 
   if (mode === 'host-relative') {
-    if (isAbsoluteUrl) {
+    if (isAbsUrl) {
       const parsed = new URL(path);
       return `${parsed.pathname}${parsed.search}`;
     }
-    const basePathname = getBasePathname(context.baseUrl);
-    const cleanBase = basePathname.replace(/\/+$/, '');
-    if (cleanBase.length > 0 && (path === cleanBase || path.startsWith(`${cleanBase}/`))) {
+    if (
+      env.cleanBasePathname.length > 0 &&
+      (path === env.cleanBasePathname || path.startsWith(`${env.cleanBasePathname}/`))
+    ) {
       return path;
     }
-    return normalizePath(basePathname, path);
+    return normalizePath(env.basePathname, path);
   }
 
-  if (isAbsoluteUrl) {
-    return stripAbsolutePrefix(path, context.baseUrl);
+  if (isAbsUrl) {
+    return stripAbsolutePrefix(path, env.context.baseUrl);
   }
 
-  return path.replace(/^\/+/, '');
+  if (path.length > 0 && path.charCodeAt(0) === 47) {
+    let start = 1;
+    while (start < path.length && path.charCodeAt(start) === 47) {
+      start++;
+    }
+    return path.slice(start);
+  }
+  return path;
 }
 
 function wrapMultipartSections(boundary: string, sections: readonly string[]): string {
-  const chunks: string[] = [];
-  for (const section of sections) {
-    chunks.push(`--${boundary}${CRLF}${section}${CRLF}`);
+  const prefix = `--${boundary}${CRLF}`;
+  let out = '';
+  for (let i = 0; i < sections.length; i++) {
+    out += `${prefix}${sections[i]!}${CRLF}`;
   }
-  chunks.push(`--${boundary}--${CRLF}`);
-  return chunks.join('');
+  return `${out}--${boundary}--${CRLF}`;
 }
 
 function serializeInnerHttpOperation(
   operation: Operation<any, any, any>,
-  context: OperationContext,
+  env: BatchSerializeEnv,
   contentId: string | undefined,
   resolveRef: (ref: BatchRef) => string,
 ): string {
-  const requestPath = resolveBatchPartPath(operation.path, context);
+  const requestPath = resolveBatchPartPath(operation.path, env);
   const hasBody = operation.body !== undefined && operation.method !== 'GET';
 
-  const headers = mergeRequestHeaders(
-    { Accept: 'application/json' },
-    context.dialect.defaultHeaders,
-    context.defaultHeaders,
-    hasBody ? { 'Content-Type': 'application/json' } : undefined,
-    operation.headers,
-  );
+  const headerBlock = operation.headers
+    ? formatHeaderBlock(
+        mergeRequestHeaders(hasBody ? env.baseJsonHeaders : env.baseGetHeaders, operation.headers),
+      )
+    : hasBody
+      ? env.baseJsonHeaderBlock
+      : env.baseGetHeaderBlock;
 
   let bodyText = '';
   if (hasBody) {
@@ -321,20 +386,12 @@ function serializeInnerHttpOperation(
     }
   }
 
-  const mimeLines: string[] = [
-    'Content-Type: application/http',
-    'Content-Transfer-Encoding: binary',
-  ];
-  if (contentId !== undefined) {
-    mimeLines.push(`Content-ID: ${contentId}`);
-  }
+  const mimeHead =
+    contentId !== undefined
+      ? `Content-Type: application/http${CRLF}Content-Transfer-Encoding: binary${CRLF}Content-ID: ${contentId}${CRLF}${CRLF}`
+      : `Content-Type: application/http${CRLF}Content-Transfer-Encoding: binary${CRLF}${CRLF}`;
 
-  const httpHeaderLines = Object.entries(headers).map(([key, value]) => `${key}: ${value}`);
-  const httpSection = [`${operation.method} ${requestPath} HTTP/1.1`, ...httpHeaderLines, '', bodyText].join(
-    CRLF,
-  );
-
-  return [...mimeLines, '', httpSection].join(CRLF);
+  return `${mimeHead}${operation.method} ${requestPath} HTTP/1.1${CRLF}${headerBlock}${CRLF}${bodyText}`;
 }
 
 function groupQueuedItems(items: readonly InternalQueuedItem[]): PlannedTopLevelPart[] {
@@ -424,9 +481,10 @@ function buildBatchMultipartBody(
   context: OperationContext,
   batchBoundary: string,
 ): string {
+  const env = createBatchSerializeEnv(context);
   let nextContentId = 1;
   const assignedContentIds = new Map<BatchOperation<any, any, any>, string>();
-  const topSections: string[] = [];
+  const topSections: string[] = new Array<string>(plannedParts.length);
 
   const resolveRef = (ref: BatchRef): string => {
     if (!executor.hasOperation(ref.operation)) {
@@ -441,30 +499,29 @@ function buildBatchMultipartBody(
     return contentIdToken;
   };
 
-  for (const part of plannedParts) {
+  for (let p = 0; p < plannedParts.length; p++) {
+    const part = plannedParts[p]!;
     if (part.kind === 'request') {
-      topSections.push(
-        serializeInnerHttpOperation(part.entry.operation, context, undefined, resolveRef),
-      );
+      topSections[p] = serializeInnerHttpOperation(part.entry.operation, env, undefined, resolveRef);
       continue;
     }
 
     const csBoundary = createBoundary('changeset');
-    const csSections: string[] = [];
+    const csEntries = part.entries;
+    const csSections: string[] = new Array<string>(csEntries.length);
 
-    for (const entry of part.entries) {
+    for (let e = 0; e < csEntries.length; e++) {
+      const entry = csEntries[e]!;
       const cid = String(nextContentId++);
       entry.contentId = cid;
-      csSections.push(serializeInnerHttpOperation(entry.operation, context, cid, resolveRef));
+      csSections[e] = serializeInnerHttpOperation(entry.operation, env, cid, resolveRef);
       if (!entry.isFollowUp) {
         assignedContentIds.set(entry.batchOperation, `$${cid}`);
       }
     }
 
     const csBody = wrapMultipartSections(csBoundary, csSections);
-    topSections.push(
-      `Content-Type: multipart/mixed; boundary=${csBoundary}${CRLF}${CRLF}${csBody}`,
-    );
+    topSections[p] = `Content-Type: multipart/mixed; boundary=${csBoundary}${CRLF}${CRLF}${csBody}`;
   }
 
   return wrapMultipartSections(batchBoundary, topSections);
@@ -474,8 +531,6 @@ function buildBatchMultipartBody(
 // Recursive Multipart Response Parser (RFC 2046)
 // ============================================================================
 
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
-
 type ParsedHttpResponsePart = {
   readonly kind: 'http';
   readonly contentId?: string;
@@ -483,7 +538,6 @@ type ParsedHttpResponsePart = {
   readonly statusText: string;
   readonly headers: Headers;
   readonly body: string;
-  readonly response?: Response;
 };
 
 type ParsedChangesetResponsePart = {
@@ -493,46 +547,49 @@ type ParsedChangesetResponsePart = {
 
 type ParsedResponsePart = ParsedHttpResponsePart | ParsedChangesetResponsePart;
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function splitContentTypeParams(headerValue: string): string[] {
+  if (headerValue.indexOf(';') === -1) {
+    return [headerValue];
+  }
   const segments: string[] = [];
-  let current = '';
+  let start = 0;
   let inQuotes = false;
   let escaped = false;
+  const len = headerValue.length;
 
-  for (let i = 0; i < headerValue.length; i++) {
-    const ch = headerValue[i]!;
+  for (let i = 0; i < len; i++) {
+    const ch = headerValue.charCodeAt(i);
     if (escaped) {
-      current += ch;
       escaped = false;
       continue;
     }
-    if (ch === '\\' && inQuotes) {
-      current += ch;
+    if (ch === 92 /* '\\' */ && inQuotes) {
       escaped = true;
       continue;
     }
-    if (ch === '"') {
+    if (ch === 34 /* '"' */) {
       inQuotes = !inQuotes;
-      current += ch;
       continue;
     }
-    if (ch === ';' && !inQuotes) {
-      segments.push(current);
-      current = '';
-      continue;
+    if (ch === 59 /* ';' */ && !inQuotes) {
+      segments.push(headerValue.slice(start, i));
+      start = i + 1;
     }
-    current += ch;
   }
 
-  segments.push(current);
+  segments.push(headerValue.slice(start));
   return segments;
 }
 
 function extractMediaType(contentType: string): string {
+  const semi = contentType.indexOf(';');
+  if (semi === -1) {
+    return contentType.trim().toLowerCase();
+  }
+  const first = contentType.slice(0, semi);
+  if (first.indexOf('"') === -1) {
+    return first.trim().toLowerCase();
+  }
   const segments = splitContentTypeParams(contentType);
   return (segments[0] ?? '').trim().toLowerCase();
 }
@@ -572,10 +629,11 @@ function extractMultipartBoundary(contentType: string): string {
 }
 
 function skipSingleLineBreak(text: string, index: number): number {
-  if (text.startsWith('\r\n', index)) {
+  const c = text.charCodeAt(index);
+  if (c === 13 && text.charCodeAt(index + 1) === 10) {
     return index + 2;
   }
-  if (text.startsWith('\n', index)) {
+  if (c === 10) {
     return index + 1;
   }
   return index;
@@ -583,19 +641,57 @@ function skipSingleLineBreak(text: string, index: number): number {
 
 function splitMultipartSections(contentType: string, rawBody: string): string[] {
   const boundary = extractMultipartBoundary(contentType);
-  const boundaryRegex = new RegExp(
-    `(?:^|\\r?\\n)--${escapeRegExp(boundary)}(--)?[ \\t]*(?=\\r?\\n|$)`,
-    'g',
-  );
+  const marker = `--${boundary}`;
+  const markerLen = marker.length;
+  const bodyLen = rawBody.length;
 
   const sections: string[] = [];
   let sawOpening = false;
   let sawClosing = false;
   let partStart = 0;
+  let searchFrom = 0;
 
-  let match: RegExpExecArray | null;
-  while ((match = boundaryRegex.exec(rawBody)) !== null) {
-    const isClosing = match[1] === '--';
+  while (searchFrom < bodyLen) {
+    const idx = rawBody.indexOf(marker, searchFrom);
+    if (idx === -1) {
+      break;
+    }
+
+    // Boundary must be at start of body or immediately preceded by \n (with optional \r)
+    let matchStart: number;
+    if (idx === 0) {
+      matchStart = 0;
+    } else if (rawBody.charCodeAt(idx - 1) === 10 /* '\n' */) {
+      matchStart = idx >= 2 && rawBody.charCodeAt(idx - 2) === 13 /* '\r' */ ? idx - 2 : idx - 1;
+    } else {
+      searchFrom = idx + 1;
+      continue;
+    }
+
+    let after = idx + markerLen;
+    let isClosing = false;
+    if (after + 1 < bodyLen && rawBody.charCodeAt(after) === 45 && rawBody.charCodeAt(after + 1) === 45) {
+      isClosing = true;
+      after += 2;
+    }
+
+    while (after < bodyLen) {
+      const ch = rawBody.charCodeAt(after);
+      if (ch === 32 || ch === 9) {
+        after++;
+      } else {
+        break;
+      }
+    }
+
+    // Must be followed by \r?\n or EOF
+    if (after < bodyLen) {
+      const nextCh = rawBody.charCodeAt(after);
+      if (nextCh !== 10 && !(nextCh === 13 && rawBody.charCodeAt(after + 1) === 10)) {
+        searchFrom = idx + 1;
+        continue;
+      }
+    }
 
     if (!sawOpening) {
       if (isClosing) {
@@ -604,18 +700,20 @@ function splitMultipartSections(contentType: string, rawBody: string): string[] 
         );
       }
       sawOpening = true;
-      partStart = skipSingleLineBreak(rawBody, match.index + match[0].length);
+      partStart = skipSingleLineBreak(rawBody, after);
+      searchFrom = partStart;
       continue;
     }
 
-    sections.push(rawBody.slice(partStart, Math.max(partStart, match.index)));
+    sections.push(rawBody.slice(partStart, Math.max(partStart, matchStart)));
 
     if (isClosing) {
       sawClosing = true;
       break;
     }
 
-    partStart = skipSingleLineBreak(rawBody, match.index + match[0].length);
+    partStart = skipSingleLineBreak(rawBody, after);
+    searchFrom = partStart;
   }
 
   if (!sawOpening) {
@@ -629,6 +727,17 @@ function splitMultipartSections(contentType: string, rawBody: string): string[] 
 }
 
 function splitHeadersAndBody(raw: string): { readonly head: string; readonly body: string } {
+  const crlfIdx = raw.indexOf('\r\n\r\n');
+  if (crlfIdx !== -1) {
+    // Verify no earlier \n\n exists before crlfIdx
+    const lfIdx = raw.indexOf('\n\n');
+    if (lfIdx === -1 || lfIdx > crlfIdx) {
+      return {
+        head: raw.slice(0, crlfIdx),
+        body: raw.slice(crlfIdx + 4),
+      };
+    }
+  }
   const match = /\r?\n\r?\n/.exec(raw);
   if (!match) {
     return { head: raw, body: '' };
@@ -639,20 +748,27 @@ function splitHeadersAndBody(raw: string): { readonly head: string; readonly bod
   };
 }
 
-function parseMimeHeaders(lines: readonly string[]): Record<string, string> {
+function parseMimeHeaders(head: string): Record<string, string> {
   const headers: Record<string, string> = {};
-  for (const line of lines) {
-    if (!line) {
-      continue;
+  let pos = 0;
+  const len = head.length;
+  while (pos < len) {
+    let eol = head.indexOf('\n', pos);
+    if (eol === -1) {
+      eol = len;
     }
-    const colonIdx = line.indexOf(':');
-    if (colonIdx <= 0) {
-      continue;
+    const lineEnd = eol > pos && head.charCodeAt(eol - 1) === 13 ? eol - 1 : eol;
+    if (lineEnd > pos) {
+      const line = head.slice(pos, lineEnd);
+      const colonIdx = line.indexOf(':');
+      if (colonIdx > 0) {
+        const name = line.slice(0, colonIdx).trim().toLowerCase();
+        const value = line.slice(colonIdx + 1).trim();
+        const existing = headers[name];
+        headers[name] = existing !== undefined ? `${existing}, ${value}` : value;
+      }
     }
-    const name = line.slice(0, colonIdx).trim().toLowerCase();
-    const value = line.slice(colonIdx + 1).trim();
-    const existing = headers[name];
-    headers[name] = existing !== undefined ? `${existing}, ${value}` : value;
+    pos = eol + 1;
   }
   return headers;
 }
@@ -672,10 +788,26 @@ function parseHttpResponseSection(
   mimeHeaders: Readonly<Record<string, string>>,
   mimeBody: string,
 ): ParsedHttpResponsePart {
-  const normalizedStart = mimeBody.replace(/^(?:\r?\n)+(?=HTTP\/)/i, '');
+  let start = 0;
+  const len = mimeBody.length;
+  while (start < len) {
+    const ch = mimeBody.charCodeAt(start);
+    if (ch === 13 || ch === 10) {
+      start++;
+    } else {
+      break;
+    }
+  }
+  const normalizedStart = start > 0 ? mimeBody.slice(start) : mimeBody;
   const { head, body } = splitHeadersAndBody(normalizedStart);
-  const lines = head.split(/\r?\n/).filter((line, idx) => idx === 0 || line.length > 0);
-  const statusLine = (lines[0] ?? '').trim();
+
+  // Parse status line (first line of head)
+  let firstEol = head.indexOf('\n');
+  if (firstEol === -1) {
+    firstEol = head.length;
+  }
+  const firstLineEnd = firstEol > 0 && head.charCodeAt(firstEol - 1) === 13 ? firstEol - 1 : firstEol;
+  const statusLine = head.slice(0, firstLineEnd).trim();
 
   const statusMatch = /^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$/i.exec(statusLine);
   if (!statusMatch) {
@@ -686,31 +818,29 @@ function parseHttpResponseSection(
   const statusText = (statusMatch[2] ?? '').trim();
   const headers = new Headers();
 
-  for (let i = 1; i < lines.length; i++) {
-    const line = lines[i]!;
-    const colonIdx = line.indexOf(':');
-    if (colonIdx <= 0) {
-      continue;
+  let pos = firstEol + 1;
+  const headLen = head.length;
+  while (pos < headLen) {
+    let eol = head.indexOf('\n', pos);
+    if (eol === -1) {
+      eol = headLen;
     }
-    const name = line.slice(0, colonIdx).trim();
-    const value = line.slice(colonIdx + 1).trim();
-    if (name.length > 0) {
-      headers.append(name, value);
+    const lineEnd = eol > pos && head.charCodeAt(eol - 1) === 13 ? eol - 1 : eol;
+    if (lineEnd > pos) {
+      const colonIdx = head.indexOf(':', pos);
+      if (colonIdx > pos && colonIdx < lineEnd) {
+        const name = head.slice(pos, colonIdx).trim();
+        const value = head.slice(colonIdx + 1, lineEnd).trim();
+        if (name.length > 0) {
+          headers.append(name, value);
+        }
+      }
     }
+    pos = eol + 1;
   }
 
   const rawContentId = mimeHeaders['content-id'] ?? headers.get('content-id') ?? undefined;
   const contentId = rawContentId !== undefined ? normalizeContentId(rawContentId) : undefined;
-
-  let response: Response | undefined;
-  if (Number.isInteger(status) && status >= 200 && status <= 599) {
-    const bodyInit = NULL_BODY_STATUSES.has(status) || body.length === 0 ? null : body;
-    response = new Response(bodyInit, {
-      status,
-      statusText,
-      headers,
-    });
-  }
 
   return {
     kind: 'http',
@@ -719,7 +849,6 @@ function parseHttpResponseSection(
     statusText,
     headers,
     body,
-    ...(response !== undefined ? { response } : {}),
   };
 }
 
@@ -728,23 +857,25 @@ function parseMultipartResponseRecursive(
   rawBody: string,
 ): ParsedResponsePart[] {
   const sections = splitMultipartSections(contentType, rawBody);
-  const parts: ParsedResponsePart[] = [];
+  const parts: ParsedResponsePart[] = new Array<ParsedResponsePart>(sections.length);
+  const emptyHeaders: Record<string, string> = {};
 
-  for (const section of sections) {
+  for (let i = 0; i < sections.length; i++) {
+    const section = sections[i]!;
     if (/^\s*HTTP\/\d+(?:\.\d+)?\s+\d{3}/i.test(section)) {
-      parts.push(parseHttpResponseSection({}, section));
+      parts[i] = parseHttpResponseSection(emptyHeaders, section);
       continue;
     }
 
     const { head: mimeHead, body: mimeBody } = splitHeadersAndBody(section);
-    const mimeHeaders = parseMimeHeaders(mimeHead.split(/\r?\n/));
+    const mimeHeaders = parseMimeHeaders(mimeHead);
     const partContentType = mimeHeaders['content-type'] ?? '';
 
     if (extractMediaType(partContentType).startsWith('multipart/')) {
       const subParts = parseMultipartResponseRecursive(partContentType, mimeBody);
-      parts.push({ kind: 'changeset', parts: subParts });
+      parts[i] = { kind: 'changeset', parts: subParts };
     } else {
-      parts.push(parseHttpResponseSection(mimeHeaders, mimeBody));
+      parts[i] = parseHttpResponseSection(mimeHeaders, mimeBody);
     }
   }
 
@@ -753,7 +884,8 @@ function parseMultipartResponseRecursive(
 
 function flattenParsedHttpParts(parts: readonly ParsedResponsePart[]): ParsedHttpResponsePart[] {
   const result: ParsedHttpResponsePart[] = [];
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
     if (part.kind === 'http') {
       result.push(part);
     } else {
@@ -775,17 +907,19 @@ function resolveNextPageBuilder(
     return operation.nextBuilder;
   }
   if (getResponseSpecKind(operation.responseSpec) === 'collection') {
-    return createNextPageBuilder(context, operation.headers);
+    return operation.headers
+      ? createNextPageBuilder(context, operation.headers)
+      : getDefaultNextPageBuilder(context);
   }
   return undefined;
 }
 
-async function parseInnerHttpPart(
+function parseInnerHttpPart(
   part: ParsedHttpResponsePart,
   operation: Operation<any, any, any>,
   context: OperationContext,
-): Promise<ODataResult<any>> {
-  if (!part.response) {
+): ODataResult<any> {
+  if (!(Number.isInteger(part.status) && part.status >= 200 && part.status <= 599)) {
     return {
       ok: false,
       status: part.status,
@@ -799,7 +933,14 @@ async function parseInnerHttpPart(
   }
 
   const nextBuilder = resolveNextPageBuilder(operation, context);
-  return parseODataResponse(part.response, operation.responseSpec, nextBuilder);
+  return parseODataResponseFromText(
+    part.status,
+    part.statusText,
+    part.headers,
+    part.body,
+    operation.responseSpec,
+    nextBuilder,
+  );
 }
 
 function makeBatchError(
@@ -886,15 +1027,15 @@ function mapShapeWithResults(
 // Public Batch Entry Points
 // ============================================================================
 
-async function matchAndParseChangeset(
+function matchAndParseChangeset(
   plannedEntries: readonly PlannedOperationEntry[],
   parsedPart: ParsedChangesetResponsePart,
   outerResponse: Response,
   context: OperationContext,
-): Promise<{
+): {
   readonly entryResults: Map<PlannedOperationEntry, ODataResult<any>>;
   readonly failure?: ODataFailure;
-}> {
+} {
   const subParts = flattenParsedHttpParts(parsedPart.parts);
   const entryByCid = new Map<string, number>();
   for (let eIdx = 0; eIdx < plannedEntries.length; eIdx++) {
@@ -947,7 +1088,7 @@ async function matchAndParseChangeset(
     if (!subPart) {
       continue;
     }
-    const opResult = await parseInnerHttpPart(subPart, entry.operation, context);
+    const opResult = parseInnerHttpPart(subPart, entry.operation, context);
     if (!opResult.ok && !changesetFailure) {
       changesetFailure = opResult;
     }
@@ -1052,13 +1193,15 @@ async function parseOuterBatchResponse<TShape>(
   }
 
   const outerContentType = response.headers.get('content-type') ?? '';
-  const rawText = NULL_BODY_STATUSES.has(response.status) ? '' : await response.text();
+  const isNullOuterStatus =
+    response.status === 204 ||
+    response.status === 304 ||
+    response.status === 101 ||
+    response.status === 205;
+  const rawText = isNullOuterStatus ? '' : await response.text();
 
   let parsedTopParts: ParsedResponsePart[];
-  if (
-    plannedParts.length === 0 &&
-    (NULL_BODY_STATUSES.has(response.status) || rawText.trim().length === 0)
-  ) {
+  if (plannedParts.length === 0 && (isNullOuterStatus || rawText.trim().length === 0)) {
     parsedTopParts = [];
   } else if (!outerContentType) {
     return makeBatchError(
@@ -1121,7 +1264,7 @@ async function parseOuterBatchResponse<TShape>(
 
     if (planned.kind === 'request') {
       if (parsed.kind === 'http') {
-        const parsedOpResult = await parseInnerHttpPart(parsed, planned.entry.operation, context);
+        const parsedOpResult = parseInnerHttpPart(parsed, planned.entry.operation, context);
         if (!parsedOpResult.ok && !firstFailure) {
           firstFailure = parsedOpResult;
         }
@@ -1145,13 +1288,13 @@ async function parseOuterBatchResponse<TShape>(
     if (parsed.kind === 'http') {
       if (planned.entries.length === 1) {
         const singleEntry = planned.entries[0]!;
-        const singleRes = await parseInnerHttpPart(parsed, singleEntry.operation, context);
+        const singleRes = parseInnerHttpPart(parsed, singleEntry.operation, context);
         if (!singleRes.ok && !firstFailure) {
           firstFailure = singleRes;
         }
         entryResults.set(singleEntry, singleRes);
       } else {
-        const dummyParse = await parseInnerHttpPart(
+        const dummyParse = parseInnerHttpPart(
           parsed,
           {
             method: 'POST',
@@ -1180,7 +1323,7 @@ async function parseOuterBatchResponse<TShape>(
       continue;
     }
 
-    const csParsed = await matchAndParseChangeset(planned.entries, parsed, response, context);
+    const csParsed = matchAndParseChangeset(planned.entries, parsed, response, context);
     for (const [entry, res] of csParsed.entryResults.entries()) {
       entryResults.set(entry, res);
     }

@@ -38,9 +38,25 @@ function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function getSortedKeys(record: Readonly<Record<string, unknown>>): string[] {
+  const keys = Object.keys(record);
+  const len = keys.length;
+  if (len <= 1) {
+    return keys;
+  }
+  for (let i = 1; i < len; i++) {
+    if (keys[i - 1]! > keys[i]!) {
+      return keys.sort(compareAscii);
+    }
+  }
+  return keys;
+}
+
 function sortRecord<T>(record: Readonly<Record<string, T>>): Record<string, T> {
   const sorted: Record<string, T> = {};
-  for (const key of Object.keys(record).sort(compareAscii)) {
+  const keys = getSortedKeys(record);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
     setOwnProperty(sorted, key, record[key]!);
   }
   return sorted;
@@ -68,33 +84,15 @@ function isValidTypeRef(
   }
 }
 
-function computeFlattenedNavigationNames(
-  entityFqn: string,
-  entityTypes: Readonly<Record<string, CsdlEntityTypeDef>>,
-): ReadonlySet<string> {
-  const navNames = new Set<string>();
-  const visited = new Set<string>();
-  let curr: string | undefined = entityFqn;
-  while (curr && !visited.has(curr)) {
-    visited.add(curr);
-    const def: CsdlEntityTypeDef | undefined = entityTypes[curr];
-    if (!def) {
-      break;
-    }
-    for (const navName of Object.keys(def.navigations)) {
-      navNames.add(navName);
-    }
-    curr = def.baseType;
-  }
-  return navNames;
-}
-
 function hasKeysInSurvivingChain(
   startFqn: string | undefined,
   entityTypes: Readonly<Record<string, CsdlEntityTypeDef>>,
 ): boolean {
+  if (!startFqn) {
+    return false;
+  }
   const visited = new Set<string>();
-  let curr = startFqn;
+  let curr: string | undefined = startFqn;
   while (curr && !visited.has(curr)) {
     visited.add(curr);
     const def: CsdlEntityTypeDef | undefined = entityTypes[curr];
@@ -118,8 +116,8 @@ function buildRuntimeKeysMap(
   readonly runtimeKeyToNamespace: Record<string, string>;
 } {
   const shortCounts = new Map<string, number>();
-  for (const fqn of fqns) {
-    const shortName = defs[fqn]!.name;
+  for (let i = 0; i < fqns.length; i++) {
+    const shortName = defs[fqns[i]!]!.name;
     shortCounts.set(shortName, (shortCounts.get(shortName) ?? 0) + 1);
   }
 
@@ -137,12 +135,14 @@ function buildRuntimeKeysMap(
     return compareAscii(a, b);
   });
 
-  for (const fqn of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    const fqn = ordered[i]!;
     const def = defs[fqn]!;
     const count = shortCounts.get(def.name) ?? 1;
-    let runtimeKey = count === 1 || (def.namespace === primaryNamespace && !usedKeys.has(def.name))
-      ? def.name
-      : def.fqn;
+    let runtimeKey =
+      count === 1 || (def.namespace === primaryNamespace && !usedKeys.has(def.name))
+        ? def.name
+        : def.fqn;
     if (usedKeys.has(runtimeKey)) {
       runtimeKey = fqn;
     }
@@ -160,38 +160,46 @@ function remapTypeRef(
   complexMap: ReadonlyMap<string, string>,
   entityMap: ReadonlyMap<string, string>,
 ): TypeRef {
-  const nullableSuffix = ref.nullable === true ? ({ nullable: true } as const) : {};
-  const collectionSuffix = ref.collection === true ? ({ collection: true } as const) : {};
+  const nullable = ref.nullable === true;
+  const collection = ref.collection === true;
 
   switch (ref.kind) {
     case 'primitive':
-      return {
-        kind: 'primitive',
-        type: ref.type,
-        ...nullableSuffix,
-        ...collectionSuffix,
-      };
-    case 'enum':
-      return {
-        kind: 'enum',
-        target: enumMap.get(ref.target) ?? ref.target,
-        ...nullableSuffix,
-        ...collectionSuffix,
-      };
-    case 'complex':
-      return {
-        kind: 'complex',
-        target: complexMap.get(ref.target) ?? ref.target,
-        ...nullableSuffix,
-        ...collectionSuffix,
-      };
-    case 'entity':
-      return {
-        kind: 'entity',
-        target: entityMap.get(ref.target) ?? ref.target,
-        ...nullableSuffix,
-        ...collectionSuffix,
-      };
+      if (nullable) {
+        return collection
+          ? { kind: 'primitive', type: ref.type, nullable: true, collection: true }
+          : { kind: 'primitive', type: ref.type, nullable: true };
+      }
+      return collection
+        ? { kind: 'primitive', type: ref.type, collection: true }
+        : { kind: 'primitive', type: ref.type };
+    case 'enum': {
+      const target = enumMap.get(ref.target) ?? ref.target;
+      if (nullable) {
+        return collection
+          ? { kind: 'enum', target, nullable: true, collection: true }
+          : { kind: 'enum', target, nullable: true };
+      }
+      return collection ? { kind: 'enum', target, collection: true } : { kind: 'enum', target };
+    }
+    case 'complex': {
+      const target = complexMap.get(ref.target) ?? ref.target;
+      if (nullable) {
+        return collection
+          ? { kind: 'complex', target, nullable: true, collection: true }
+          : { kind: 'complex', target, nullable: true };
+      }
+      return collection ? { kind: 'complex', target, collection: true } : { kind: 'complex', target };
+    }
+    case 'entity': {
+      const target = entityMap.get(ref.target) ?? ref.target;
+      if (nullable) {
+        return collection
+          ? { kind: 'entity', target, nullable: true, collection: true }
+          : { kind: 'entity', target, nullable: true };
+      }
+      return collection ? { kind: 'entity', target, collection: true } : { kind: 'entity', target };
+    }
   }
 }
 
@@ -245,16 +253,23 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
 
   // ComplexTypes closure
   const closedComplexes: Record<string, CsdlComplexTypeDef> = {};
-  for (const [fqn, ct] of Object.entries(model.complexTypes)) {
+  for (const fqn in model.complexTypes) {
+    const ct = model.complexTypes[fqn]!;
+    if (ct.baseType === undefined) {
+      closedComplexes[fqn] = ct;
+      continue;
+    }
+
     const visited = new Set<string>([fqn]);
     const skippedChain: CsdlComplexTypeDef[] = [];
     let nearestSurvivingBase: string | undefined;
     let danglingBase: string | undefined;
-    let curr = ct.baseType;
+    let hitCycle = false;
+    let curr: string | undefined = ct.baseType;
 
     while (curr) {
       if (visited.has(curr)) {
-        // Cycle hit: break back-edge cleanly rather than looping or emitting cyclic baseType.
+        hitCycle = true;
         break;
       }
       visited.add(curr);
@@ -263,15 +278,29 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
         nearestSurvivingBase = curr;
         break;
       }
-      const dropped = droppedComplexes[curr];
+      const dropped: CsdlComplexTypeDef | undefined = droppedComplexes[curr];
       if (dropped) {
         skippedChain.push(dropped);
         curr = dropped.baseType;
         continue;
       }
-      // Neither surviving nor excluded/dropped ancestor -> genuinely dangling baseType.
       danglingBase = curr;
       break;
+    }
+
+    if (skippedChain.length === 0 && !hitCycle) {
+      closedComplexes[fqn] = ct;
+      continue;
+    }
+
+    const resolvedBase = danglingBase ?? nearestSurvivingBase;
+    if (skippedChain.length === 0) {
+      const { baseType: _ignoredBase, ...ctRest } = ct;
+      closedComplexes[fqn] = {
+        ...ctRest,
+        ...(resolvedBase !== undefined ? { baseType: resolvedBase } : {}),
+      };
+      continue;
     }
 
     const mergedProperties: Record<string, TypeRef> = {};
@@ -284,7 +313,6 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     assignOwnProperties(mergedProperties, ct.properties);
     assignOwnProperties(mergedNavigations, ct.navigations);
 
-    const resolvedBase = danglingBase ?? nearestSurvivingBase;
     const { baseType: _ignoredBase, ...ctRest } = ct;
     closedComplexes[fqn] = {
       ...ctRest,
@@ -294,31 +322,42 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     };
   }
 
-  // Index surviving and dropped bound operations by entity FQN for inheritance closure
+  // Index surviving and dropped bound operations by entity FQN ONLY when droppedOps exist
   const survivingOps: CsdlOperationDef[] = [...model.actions, ...model.functions];
-  const survivingOpSigsByEntity = new Map<string, Set<string>>();
-  for (const op of survivingOps) {
-    if (!op.isBound || !op.bindingEntityType) {
-      continue;
-    }
-    let set = survivingOpSigsByEntity.get(op.bindingEntityType);
-    if (!set) {
-      set = new Set<string>();
-      survivingOpSigsByEntity.set(op.bindingEntityType, set);
-    }
-    set.add(`${op.kind}:${op.bindingCollection ? '1' : '0'}:${op.name}`);
-  }
+  let survivingOpSigsByEntity: Map<string, Set<string>> | undefined;
+  let droppedOpsByEntity: Map<string, CsdlOperationDef[]> | undefined;
 
-  const droppedOpsByEntity = new Map<string, CsdlOperationDef[]>();
-  for (const op of droppedOps) {
-    if (!op.isBound || !op.bindingEntityType) {
-      continue;
+  if (droppedOps.length > 0) {
+    droppedOpsByEntity = new Map<string, CsdlOperationDef[]>();
+    for (let i = 0; i < droppedOps.length; i++) {
+      const op = droppedOps[i]!;
+      if (!op.isBound || !op.bindingEntityType) {
+        continue;
+      }
+      const list = droppedOpsByEntity.get(op.bindingEntityType);
+      if (list) {
+        list.push(op);
+      } else {
+        droppedOpsByEntity.set(op.bindingEntityType, [op]);
+      }
     }
-    const list = droppedOpsByEntity.get(op.bindingEntityType);
-    if (list) {
-      list.push(op);
+
+    if (droppedOpsByEntity.size > 0) {
+      survivingOpSigsByEntity = new Map<string, Set<string>>();
+      for (let i = 0; i < survivingOps.length; i++) {
+        const op = survivingOps[i]!;
+        if (!op.isBound || !op.bindingEntityType) {
+          continue;
+        }
+        let set = survivingOpSigsByEntity.get(op.bindingEntityType);
+        if (!set) {
+          set = new Set<string>();
+          survivingOpSigsByEntity.set(op.bindingEntityType, set);
+        }
+        set.add(`${op.kind}:${op.bindingCollection ? '1' : '0'}:${op.name}`);
+      }
     } else {
-      droppedOpsByEntity.set(op.bindingEntityType, [op]);
+      droppedOpsByEntity = undefined;
     }
   }
 
@@ -326,15 +365,23 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
   const closedEntities: Record<string, CsdlEntityTypeDef> = {};
   const inlinedBoundOps: CsdlOperationDef[] = [];
 
-  for (const [fqn, et] of Object.entries(model.entityTypes)) {
+  for (const fqn in model.entityTypes) {
+    const et = model.entityTypes[fqn]!;
+    if (et.baseType === undefined) {
+      closedEntities[fqn] = et;
+      continue;
+    }
+
     const visited = new Set<string>([fqn]);
     const skippedChain: CsdlEntityTypeDef[] = [];
     let nearestSurvivingBase: string | undefined;
     let danglingBase: string | undefined;
-    let curr = et.baseType;
+    let hitCycle = false;
+    let curr: string | undefined = et.baseType;
 
     while (curr) {
       if (visited.has(curr)) {
+        hitCycle = true;
         break;
       }
       visited.add(curr);
@@ -343,7 +390,7 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
         nearestSurvivingBase = curr;
         break;
       }
-      const dropped = droppedEntities[curr];
+      const dropped: CsdlEntityTypeDef | undefined = droppedEntities[curr];
       if (dropped) {
         skippedChain.push(dropped);
         curr = dropped.baseType;
@@ -351,6 +398,21 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
       }
       danglingBase = curr;
       break;
+    }
+
+    if (skippedChain.length === 0 && !hitCycle) {
+      closedEntities[fqn] = et;
+      continue;
+    }
+
+    const resolvedBase = danglingBase ?? nearestSurvivingBase;
+    if (skippedChain.length === 0) {
+      const { baseType: _ignoredBase, ...etRest } = et;
+      closedEntities[fqn] = {
+        ...etRest,
+        ...(resolvedBase !== undefined ? { baseType: resolvedBase } : {}),
+      };
+      continue;
     }
 
     const mergedProperties: Record<string, TypeRef> = {};
@@ -366,7 +428,8 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     // Keys: preserve own keys, or keep inherited via surviving ancestor, else inline from nearest skipped ancestor.
     let resolvedKeys: readonly RuntimeKeyRef[] = et.keys;
     if (resolvedKeys.length === 0 && !hasKeysInSurvivingChain(nearestSurvivingBase, model.entityTypes)) {
-      for (const anc of skippedChain) {
+      for (let i = 0; i < skippedChain.length; i++) {
+        const anc = skippedChain[i]!;
         if (anc.keys.length > 0) {
           resolvedKeys = anc.keys;
           break;
@@ -375,32 +438,34 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
 
     // Inline bound ops from skipped ancestors onto this first surviving descendant.
-    // Walk newest -> oldest skipped ancestor; child/closer ancestor shadows older ancestor per (kind, name, collection).
-    const boundOnSelfOrCloser = new Set<string>(survivingOpSigsByEntity.get(fqn));
+    if (droppedOpsByEntity) {
+      const boundOnSelfOrCloser = new Set<string>(survivingOpSigsByEntity?.get(fqn));
 
-    for (const anc of skippedChain) {
-      const ancOps = droppedOpsByEntity.get(anc.fqn);
-      if (!ancOps) {
-        continue;
-      }
-      const newlyClaimedThisLevel = new Set<string>();
-      for (const ancOp of ancOps) {
-        const opKey = `${ancOp.kind}:${ancOp.bindingCollection ? '1' : '0'}:${ancOp.name}`;
-        if (boundOnSelfOrCloser.has(opKey)) {
+      for (let i = 0; i < skippedChain.length; i++) {
+        const anc = skippedChain[i]!;
+        const ancOps = droppedOpsByEntity.get(anc.fqn);
+        if (!ancOps) {
           continue;
         }
-        newlyClaimedThisLevel.add(opKey);
-        inlinedBoundOps.push({
-          ...ancOp,
-          bindingEntityType: fqn,
-        });
-      }
-      for (const opKey of newlyClaimedThisLevel) {
-        boundOnSelfOrCloser.add(opKey);
+        const newlyClaimedThisLevel = new Set<string>();
+        for (let j = 0; j < ancOps.length; j++) {
+          const ancOp = ancOps[j]!;
+          const opKey = `${ancOp.kind}:${ancOp.bindingCollection ? '1' : '0'}:${ancOp.name}`;
+          if (boundOnSelfOrCloser.has(opKey)) {
+            continue;
+          }
+          newlyClaimedThisLevel.add(opKey);
+          inlinedBoundOps.push({
+            ...ancOp,
+            bindingEntityType: fqn,
+          });
+        }
+        for (const opKey of newlyClaimedThisLevel) {
+          boundOnSelfOrCloser.add(opKey);
+        }
       }
     }
 
-    const resolvedBase = danglingBase ?? nearestSurvivingBase;
     const { baseType: _ignoredBase, ...etRest } = et;
     closedEntities[fqn] = {
       ...etRest,
@@ -419,53 +484,131 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
   const survivingComplexSet = new Set(Object.keys(closedComplexes));
   const survivingEnumSet = new Set(Object.keys(model.enums));
 
-  // Prune navigations pointing to excluded/missing entity types
-  for (const [fqn, et] of Object.entries(closedEntities)) {
-    const prunedNavs: Record<string, RuntimeNavigationDef> = {};
-    for (const [navName, nav] of Object.entries(et.navigations)) {
-      if (survivingEntitySet.has(nav.target)) {
-        setOwnProperty(prunedNavs, navName, nav);
+  // Copy-on-write navigation pruning on entities & complex types
+  for (const fqn in closedEntities) {
+    const et = closedEntities[fqn]!;
+    let needsPrune = false;
+    for (const navName in et.navigations) {
+      if (!survivingEntitySet.has(et.navigations[navName]!.target)) {
+        needsPrune = true;
+        break;
       }
     }
-    closedEntities[fqn] = { ...et, navigations: prunedNavs };
+    if (needsPrune) {
+      const prunedNavs: Record<string, RuntimeNavigationDef> = {};
+      for (const navName in et.navigations) {
+        const nav = et.navigations[navName]!;
+        if (survivingEntitySet.has(nav.target)) {
+          setOwnProperty(prunedNavs, navName, nav);
+        }
+      }
+      closedEntities[fqn] = { ...et, navigations: prunedNavs };
+    }
   }
 
-  for (const [fqn, ct] of Object.entries(closedComplexes)) {
-    const prunedNavs: Record<string, RuntimeNavigationDef> = {};
-    for (const [navName, nav] of Object.entries(ct.navigations)) {
-      if (survivingEntitySet.has(nav.target)) {
-        setOwnProperty(prunedNavs, navName, nav);
+  for (const fqn in closedComplexes) {
+    const ct = closedComplexes[fqn]!;
+    let needsPrune = false;
+    for (const navName in ct.navigations) {
+      if (!survivingEntitySet.has(ct.navigations[navName]!.target)) {
+        needsPrune = true;
+        break;
       }
     }
-    closedComplexes[fqn] = { ...ct, navigations: prunedNavs };
+    if (needsPrune) {
+      const prunedNavs: Record<string, RuntimeNavigationDef> = {};
+      for (const navName in ct.navigations) {
+        const nav = ct.navigations[navName]!;
+        if (survivingEntitySet.has(nav.target)) {
+          setOwnProperty(prunedNavs, navName, nav);
+        }
+      }
+      closedComplexes[fqn] = { ...ct, navigations: prunedNavs };
+    }
   }
 
   // Prune entitySets / singletons targeting missing entities, then prune dangling navigationBindings
   const prunedEntitySets: Record<string, (typeof model.entitySets)[string]> = {};
-  for (const [setName, setDef] of Object.entries(model.entitySets)) {
+  for (const setName in model.entitySets) {
+    const setDef = model.entitySets[setName]!;
     if (survivingEntitySet.has(setDef.entityType)) {
       prunedEntitySets[setName] = setDef;
     }
   }
 
   const prunedSingletons: Record<string, (typeof model.singletons)[string]> = {};
-  for (const [sName, sDef] of Object.entries(model.singletons)) {
+  for (const sName in model.singletons) {
+    const sDef = model.singletons[sName]!;
     if (survivingEntitySet.has(sDef.entityType)) {
       prunedSingletons[sName] = sDef;
     }
   }
 
+  const flattenedNavNamesCache = new Map<string, ReadonlySet<string>>();
+  const getFlattenedNavNames = (entityFqn: string): ReadonlySet<string> => {
+    let cached = flattenedNavNamesCache.get(entityFqn);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const navNames = new Set<string>();
+    const visited = new Set<string>();
+    let curr: string | undefined = entityFqn;
+    while (curr && !visited.has(curr)) {
+      visited.add(curr);
+      const def: CsdlEntityTypeDef | undefined = closedEntities[curr];
+      if (!def) {
+        break;
+      }
+      for (const navName in def.navigations) {
+        navNames.add(navName);
+      }
+      curr = def.baseType;
+    }
+    flattenedNavNamesCache.set(entityFqn, navNames);
+    return navNames;
+  };
+
+  const hasNavigationOnEntity = (entityTypeFqn: string, navName: string): boolean => {
+    const et = closedEntities[entityTypeFqn];
+    if (!et) {
+      return false;
+    }
+    if (et.baseType === undefined) {
+      return Object.hasOwn(et.navigations, navName);
+    }
+    return getFlattenedNavNames(entityTypeFqn).has(navName);
+  };
+
   const pruneContainerBindings = (
     entityTypeFqn: string,
     bindings: Readonly<Record<string, string>>,
-  ): Record<string, string> => {
-    const navNames = computeFlattenedNavigationNames(entityTypeFqn, closedEntities);
+  ): Readonly<Record<string, string>> => {
+    let needsPrune = false;
+    for (const bindingPath in bindings) {
+      const targetContainer = bindings[bindingPath]!;
+      if (
+        (!Object.hasOwn(prunedEntitySets, targetContainer) &&
+          !Object.hasOwn(prunedSingletons, targetContainer)) ||
+        (!bindingPath.includes('/') && !hasNavigationOnEntity(entityTypeFqn, bindingPath))
+      ) {
+        needsPrune = true;
+        break;
+      }
+    }
+    if (!needsPrune) {
+      return bindings;
+    }
+
     const out: Record<string, string> = {};
-    for (const [bindingPath, targetContainer] of Object.entries(bindings)) {
-      if (!(targetContainer in prunedEntitySets) && !(targetContainer in prunedSingletons)) {
+    for (const bindingPath in bindings) {
+      const targetContainer = bindings[bindingPath]!;
+      if (
+        !Object.hasOwn(prunedEntitySets, targetContainer) &&
+        !Object.hasOwn(prunedSingletons, targetContainer)
+      ) {
         continue;
       }
-      if (!bindingPath.includes('/') && !navNames.has(bindingPath)) {
+      if (!bindingPath.includes('/') && !hasNavigationOnEntity(entityTypeFqn, bindingPath)) {
         continue;
       }
       out[bindingPath] = targetContainer;
@@ -473,58 +616,85 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     return out;
   };
 
-  for (const [setName, setDef] of Object.entries(prunedEntitySets)) {
-    prunedEntitySets[setName] = {
-      ...setDef,
-      navigationBindings: pruneContainerBindings(setDef.entityType, setDef.navigationBindings),
-    };
+  for (const setName in prunedEntitySets) {
+    const setDef = prunedEntitySets[setName]!;
+    const prunedBindings = pruneContainerBindings(setDef.entityType, setDef.navigationBindings);
+    if (prunedBindings !== setDef.navigationBindings) {
+      prunedEntitySets[setName] = {
+        ...setDef,
+        navigationBindings: prunedBindings,
+      };
+    }
   }
-  for (const [sName, sDef] of Object.entries(prunedSingletons)) {
-    prunedSingletons[sName] = {
-      ...sDef,
-      navigationBindings: pruneContainerBindings(sDef.entityType, sDef.navigationBindings),
-    };
+  for (const sName in prunedSingletons) {
+    const sDef = prunedSingletons[sName]!;
+    const prunedBindings = pruneContainerBindings(sDef.entityType, sDef.navigationBindings);
+    if (prunedBindings !== sDef.navigationBindings) {
+      prunedSingletons[sName] = {
+        ...sDef,
+        navigationBindings: prunedBindings,
+      };
+    }
   }
 
   // Prune operations whose binding entity, parameter types, or return type reference missing types
-  const allCandidateOps = [...survivingOps, ...inlinedBoundOps];
-  const prunedOps = allCandidateOps.filter((op) => {
+  const allCandidateOps =
+    inlinedBoundOps.length > 0 ? [...survivingOps, ...inlinedBoundOps] : survivingOps;
+  const prunedOps: CsdlOperationDef[] = [];
+  const prunedActions: CsdlOperationDef[] = [];
+  const prunedFunctions: CsdlOperationDef[] = [];
+  const unboundActionFqns = new Set<string>();
+  const unboundFunctionFqns = new Set<string>();
+
+  for (let i = 0; i < allCandidateOps.length; i++) {
+    const op = allCandidateOps[i]!;
     if (op.isBound) {
       if (!op.bindingEntityType || !survivingEntitySet.has(op.bindingEntityType)) {
-        return false;
+        continue;
       }
     }
-    for (const paramRef of Object.values(op.parameters)) {
-      if (!isValidTypeRef(paramRef, survivingEnumSet, survivingComplexSet, survivingEntitySet)) {
-        return false;
+    let valid = true;
+    for (const paramName in op.parameters) {
+      if (!isValidTypeRef(op.parameters[paramName]!, survivingEnumSet, survivingComplexSet, survivingEntitySet)) {
+        valid = false;
+        break;
       }
+    }
+    if (!valid) {
+      continue;
     }
     if (
       op.returnType !== undefined &&
       !isValidTypeRef(op.returnType, survivingEnumSet, survivingComplexSet, survivingEntitySet)
     ) {
-      return false;
+      continue;
     }
-    return true;
-  });
-
-  const prunedActions = prunedOps.filter((op) => op.kind === 'action');
-  const prunedFunctions = prunedOps.filter((op) => op.kind === 'function');
+    prunedOps.push(op);
+    if (op.kind === 'action') {
+      prunedActions.push(op);
+      if (!op.isBound) {
+        unboundActionFqns.add(op.fqn);
+      }
+    } else {
+      prunedFunctions.push(op);
+      if (!op.isBound) {
+        unboundFunctionFqns.add(op.fqn);
+      }
+    }
+  }
 
   // Prune actionImports / functionImports whose target unbound op is absent or shadowed by a bound op
-  const unboundActionFqns = new Set(prunedActions.filter((op) => !op.isBound).map((op) => op.fqn));
   const prunedActionImports: Record<string, string> = {};
-  for (const [impName, targetFqn] of Object.entries(model.actionImports)) {
+  for (const impName in model.actionImports) {
+    const targetFqn = model.actionImports[impName]!;
     if (unboundActionFqns.has(targetFqn)) {
       prunedActionImports[impName] = targetFqn;
     }
   }
 
-  const unboundFunctionFqns = new Set(
-    prunedFunctions.filter((op) => !op.isBound).map((op) => op.fqn),
-  );
   const prunedFunctionImports: Record<string, string> = {};
-  for (const [impName, targetFqn] of Object.entries(model.functionImports)) {
+  for (const impName in model.functionImports) {
+    const targetFqn = model.functionImports[impName]!;
     if (unboundFunctionFqns.has(targetFqn)) {
       prunedFunctionImports[impName] = targetFqn;
     }
@@ -539,30 +709,32 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
   const complexWorklist: string[] = [];
 
   const markRef = (ref: TypeRef): void => {
-    if (ref.kind === 'enum' && survivingEnumSet.has(ref.target)) {
-      markedEnums.add(ref.target);
-    } else if (
-      ref.kind === 'complex' &&
-      survivingComplexSet.has(ref.target) &&
-      !markedComplex.has(ref.target)
-    ) {
-      markedComplex.add(ref.target);
-      complexWorklist.push(ref.target);
+    if (ref.kind === 'enum') {
+      if (survivingEnumSet.has(ref.target)) {
+        markedEnums.add(ref.target);
+      }
+    } else if (ref.kind === 'complex') {
+      if (survivingComplexSet.has(ref.target) && !markedComplex.has(ref.target)) {
+        markedComplex.add(ref.target);
+        complexWorklist.push(ref.target);
+      }
     }
   };
 
-  for (const et of Object.values(closedEntities)) {
-    for (const keyRef of et.keys) {
-      markRef(keyRef.type);
+  for (const fqn in closedEntities) {
+    const et = closedEntities[fqn]!;
+    for (let i = 0; i < et.keys.length; i++) {
+      markRef(et.keys[i]!.type);
     }
-    for (const propRef of Object.values(et.properties)) {
-      markRef(propRef);
+    for (const propName in et.properties) {
+      markRef(et.properties[propName]!);
     }
   }
 
-  for (const op of prunedOps) {
-    for (const paramRef of Object.values(op.parameters)) {
-      markRef(paramRef);
+  for (let i = 0; i < prunedOps.length; i++) {
+    const op = prunedOps[i]!;
+    for (const paramName in op.parameters) {
+      markRef(op.parameters[paramName]!);
     }
     if (op.returnType !== undefined) {
       markRef(op.returnType);
@@ -579,8 +751,8 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
       markedComplex.add(ct.baseType);
       complexWorklist.push(ct.baseType);
     }
-    for (const propRef of Object.values(ct.properties)) {
-      markRef(propRef);
+    for (const propName in ct.properties) {
+      markRef(ct.properties[propName]!);
     }
   }
 
@@ -598,19 +770,21 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
   // 3.4 Referential-integrity verification
   // --------------------------------------------------------------------------
 
-  const finalEntitySet = new Set(Object.keys(closedEntities));
-  const finalComplexSet = new Set(Object.keys(gcComplexes));
-  const finalEnumSet = new Set(Object.keys(gcEnums));
+  const finalEntitySet = survivingEntitySet;
+  const finalComplexSet = markedComplex;
+  const finalEnumSet = markedEnums;
   const errors: string[] = [];
 
-  for (const [setName, setDef] of Object.entries(prunedEntitySets)) {
+  for (const setName in prunedEntitySets) {
+    const setDef = prunedEntitySets[setName]!;
     if (!finalEntitySet.has(setDef.entityType)) {
       errors.push(
         `EntitySet "${setName}" references missing EntityType "${setDef.entityType}".`,
       );
     }
-    for (const [navPath, target] of Object.entries(setDef.navigationBindings)) {
-      if (!(target in prunedEntitySets) && !(target in prunedSingletons)) {
+    for (const navPath in setDef.navigationBindings) {
+      const target = setDef.navigationBindings[navPath]!;
+      if (!Object.hasOwn(prunedEntitySets, target) && !Object.hasOwn(prunedSingletons, target)) {
         errors.push(
           `EntitySet "${setName}" NavigationPropertyBinding "${navPath}" references missing target "${target}".`,
         );
@@ -618,14 +792,16 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
   }
 
-  for (const [sName, sDef] of Object.entries(prunedSingletons)) {
+  for (const sName in prunedSingletons) {
+    const sDef = prunedSingletons[sName]!;
     if (!finalEntitySet.has(sDef.entityType)) {
       errors.push(
         `Singleton "${sName}" references missing EntityType "${sDef.entityType}".`,
       );
     }
-    for (const [navPath, target] of Object.entries(sDef.navigationBindings)) {
-      if (!(target in prunedEntitySets) && !(target in prunedSingletons)) {
+    for (const navPath in sDef.navigationBindings) {
+      const target = sDef.navigationBindings[navPath]!;
+      if (!Object.hasOwn(prunedEntitySets, target) && !Object.hasOwn(prunedSingletons, target)) {
         errors.push(
           `Singleton "${sName}" NavigationPropertyBinding "${navPath}" references missing target "${target}".`,
         );
@@ -633,25 +809,29 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
   }
 
-  for (const [fqn, et] of Object.entries(closedEntities)) {
+  for (const fqn in closedEntities) {
+    const et = closedEntities[fqn]!;
     if (et.baseType !== undefined && !finalEntitySet.has(et.baseType)) {
       errors.push(`EntityType "${fqn}" has dangling baseType "${et.baseType}".`);
     }
-    for (const keyRef of et.keys) {
+    for (let i = 0; i < et.keys.length; i++) {
+      const keyRef = et.keys[i]!;
       if (!isValidTypeRef(keyRef.type, finalEnumSet, finalComplexSet, finalEntitySet)) {
         errors.push(
           `EntityType "${fqn}" key "${keyRef.name}" references missing type "${getTypeRefTargets(keyRef.type) ?? ''}".`,
         );
       }
     }
-    for (const [propName, propRef] of Object.entries(et.properties)) {
+    for (const propName in et.properties) {
+      const propRef = et.properties[propName]!;
       if (!isValidTypeRef(propRef, finalEnumSet, finalComplexSet, finalEntitySet)) {
         errors.push(
           `EntityType "${fqn}" property "${propName}" references missing ${propRef.kind} type "${getTypeRefTargets(propRef) ?? ''}".`,
         );
       }
     }
-    for (const [navName, nav] of Object.entries(et.navigations)) {
+    for (const navName in et.navigations) {
+      const nav = et.navigations[navName]!;
       if (!finalEntitySet.has(nav.target)) {
         errors.push(
           `EntityType "${fqn}" navigation "${navName}" references missing EntityType "${nav.target}".`,
@@ -660,18 +840,21 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
   }
 
-  for (const [fqn, ct] of Object.entries(gcComplexes)) {
+  for (const fqn in gcComplexes) {
+    const ct = gcComplexes[fqn]!;
     if (ct.baseType !== undefined && !finalComplexSet.has(ct.baseType)) {
       errors.push(`ComplexType "${fqn}" has dangling baseType "${ct.baseType}".`);
     }
-    for (const [propName, propRef] of Object.entries(ct.properties)) {
+    for (const propName in ct.properties) {
+      const propRef = ct.properties[propName]!;
       if (!isValidTypeRef(propRef, finalEnumSet, finalComplexSet, finalEntitySet)) {
         errors.push(
           `ComplexType "${fqn}" property "${propName}" references missing ${propRef.kind} type "${getTypeRefTargets(propRef) ?? ''}".`,
         );
       }
     }
-    for (const [navName, nav] of Object.entries(ct.navigations)) {
+    for (const navName in ct.navigations) {
+      const nav = ct.navigations[navName]!;
       if (!finalEntitySet.has(nav.target)) {
         errors.push(
           `ComplexType "${fqn}" navigation "${navName}" references missing EntityType "${nav.target}".`,
@@ -680,13 +863,15 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
   }
 
-  for (const op of prunedOps) {
+  for (let i = 0; i < prunedOps.length; i++) {
+    const op = prunedOps[i]!;
     if (op.isBound && (!op.bindingEntityType || !finalEntitySet.has(op.bindingEntityType))) {
       errors.push(
         `Bound ${op.kind} "${op.fqn}" references missing binding EntityType "${op.bindingEntityType ?? ''}".`,
       );
     }
-    for (const [paramName, paramRef] of Object.entries(op.parameters)) {
+    for (const paramName in op.parameters) {
+      const paramRef = op.parameters[paramName]!;
       if (!isValidTypeRef(paramRef, finalEnumSet, finalComplexSet, finalEntitySet)) {
         errors.push(
           `${op.kind} "${op.fqn}" parameter "${paramName}" references missing ${paramRef.kind} type "${getTypeRefTargets(paramRef) ?? ''}".`,
@@ -703,7 +888,8 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
   }
 
-  for (const [impName, targetFqn] of Object.entries(prunedActionImports)) {
+  for (const impName in prunedActionImports) {
+    const targetFqn = prunedActionImports[impName]!;
     if (!unboundActionFqns.has(targetFqn)) {
       errors.push(
         `ActionImport "${impName}" references missing or non-unbound Action "${targetFqn}".`,
@@ -711,7 +897,8 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
     }
   }
 
-  for (const [impName, targetFqn] of Object.entries(prunedFunctionImports)) {
+  for (const impName in prunedFunctionImports) {
+    const targetFqn = prunedFunctionImports[impName]!;
     if (!unboundFunctionFqns.has(targetFqn)) {
       errors.push(
         `FunctionImport "${impName}" references missing or non-unbound Function "${targetFqn}".`,
@@ -741,9 +928,14 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
   );
   const enumKeyMap = buildRuntimeKeysMap(Object.keys(gcEnums), gcEnums, model.namespace);
 
+  const enumMap = enumKeyMap.fqnToRuntimeKey;
+  const complexMap = complexKeyMap.fqnToRuntimeKey;
+  const entityMap = entityKeyMap.fqnToRuntimeKey;
+
   const enumsOut: Record<string, RuntimeEnumDef> = {};
-  for (const [fqn, enumDef] of Object.entries(gcEnums)) {
-    const key = enumKeyMap.fqnToRuntimeKey.get(fqn)!;
+  for (const fqn in gcEnums) {
+    const enumDef = gcEnums[fqn]!;
+    const key = enumMap.get(fqn)!;
     enumsOut[key] = {
       isFlags: enumDef.isFlags,
       members: sortRecord(enumDef.members),
@@ -752,122 +944,116 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
   }
 
   const complexOut: Record<string, RuntimeComplexTypeDef> = {};
-  for (const [fqn, ct] of Object.entries(gcComplexes)) {
-    const key = complexKeyMap.fqnToRuntimeKey.get(fqn)!;
+  for (const fqn in gcComplexes) {
+    const ct = gcComplexes[fqn]!;
+    const key = complexMap.get(fqn)!;
+    const propKeys = getSortedKeys(ct.properties);
     const propsOut: Record<string, TypeRef> = {};
-    for (const [propName, propRef] of Object.entries(ct.properties)) {
+    for (let i = 0; i < propKeys.length; i++) {
+      const propName = propKeys[i]!;
       setOwnProperty(
         propsOut,
         propName,
-        remapTypeRef(
-          propRef,
-          enumKeyMap.fqnToRuntimeKey,
-          complexKeyMap.fqnToRuntimeKey,
-          entityKeyMap.fqnToRuntimeKey,
-        ),
+        remapTypeRef(ct.properties[propName]!, enumMap, complexMap, entityMap),
       );
     }
+    const navKeys = getSortedKeys(ct.navigations);
     const navsOut: Record<string, RuntimeNavigationDef> = {};
-    for (const [navName, nav] of Object.entries(ct.navigations)) {
+    for (let i = 0; i < navKeys.length; i++) {
+      const navName = navKeys[i]!;
+      const nav = ct.navigations[navName]!;
       setOwnProperty(navsOut, navName, {
-        target: entityKeyMap.fqnToRuntimeKey.get(nav.target) ?? nav.target,
+        target: entityMap.get(nav.target) ?? nav.target,
         collection: nav.collection,
         ...(nav.nullable === true ? { nullable: true } : {}),
       });
     }
     const baseKey =
-      ct.baseType !== undefined
-        ? (complexKeyMap.fqnToRuntimeKey.get(ct.baseType) ?? ct.baseType)
-        : undefined;
+      ct.baseType !== undefined ? (complexMap.get(ct.baseType) ?? ct.baseType) : undefined;
     complexOut[key] = {
       ...(baseKey !== undefined ? { baseType: baseKey } : {}),
-      properties: sortRecord(propsOut),
-      ...(Object.keys(navsOut).length > 0 ? { navigations: sortRecord(navsOut) } : {}),
+      properties: propsOut,
+      ...(navKeys.length > 0 ? { navigations: navsOut } : {}),
     };
   }
 
   const entitiesOut: Record<string, RuntimeEntityTypeDef> = {};
-  for (const [fqn, et] of Object.entries(closedEntities)) {
-    const key = entityKeyMap.fqnToRuntimeKey.get(fqn)!;
+  for (const fqn in closedEntities) {
+    const et = closedEntities[fqn]!;
+    const key = entityMap.get(fqn)!;
+    const propKeys = getSortedKeys(et.properties);
     const propsOut: Record<string, TypeRef> = {};
-    for (const [propName, propRef] of Object.entries(et.properties)) {
+    for (let i = 0; i < propKeys.length; i++) {
+      const propName = propKeys[i]!;
       setOwnProperty(
         propsOut,
         propName,
-        remapTypeRef(
-          propRef,
-          enumKeyMap.fqnToRuntimeKey,
-          complexKeyMap.fqnToRuntimeKey,
-          entityKeyMap.fqnToRuntimeKey,
-        ),
+        remapTypeRef(et.properties[propName]!, enumMap, complexMap, entityMap),
       );
     }
+    const navKeys = getSortedKeys(et.navigations);
     const navsOut: Record<string, RuntimeNavigationDef> = {};
-    for (const [navName, nav] of Object.entries(et.navigations)) {
+    for (let i = 0; i < navKeys.length; i++) {
+      const navName = navKeys[i]!;
+      const nav = et.navigations[navName]!;
       setOwnProperty(navsOut, navName, {
-        target: entityKeyMap.fqnToRuntimeKey.get(nav.target) ?? nav.target,
+        target: entityMap.get(nav.target) ?? nav.target,
         collection: nav.collection,
         ...(nav.nullable === true ? { nullable: true } : {}),
       });
     }
-    const keysOut: RuntimeKeyRef[] = et.keys.map((k) => ({
-      name: k.name,
-      type: remapTypeRef(
-        { ...k.type, nullable: false },
-        enumKeyMap.fqnToRuntimeKey,
-        complexKeyMap.fqnToRuntimeKey,
-        entityKeyMap.fqnToRuntimeKey,
-      ),
-    }));
+    const keysOut: RuntimeKeyRef[] = new Array<RuntimeKeyRef>(et.keys.length);
+    for (let i = 0; i < et.keys.length; i++) {
+      const k = et.keys[i]!;
+      keysOut[i] = {
+        name: k.name,
+        type: remapTypeRef({ ...k.type, nullable: false }, enumMap, complexMap, entityMap),
+      };
+    }
     const baseKey =
-      et.baseType !== undefined
-        ? (entityKeyMap.fqnToRuntimeKey.get(et.baseType) ?? et.baseType)
-        : undefined;
+      et.baseType !== undefined ? (entityMap.get(et.baseType) ?? et.baseType) : undefined;
 
     entitiesOut[key] = {
       ...(baseKey !== undefined ? { baseType: baseKey } : {}),
       ...(et.abstract ? { abstract: true } : {}),
       keys: keysOut,
-      properties: sortRecord(propsOut),
-      navigations: sortRecord(navsOut),
+      properties: propsOut,
+      navigations: navsOut,
     };
   }
 
   const entitySetsOut: Record<string, RuntimeEntitySetDef> = {};
-  for (const [setName, setDef] of Object.entries(prunedEntitySets)) {
+  for (const setName in prunedEntitySets) {
+    const setDef = prunedEntitySets[setName]!;
     const sortedBindings = sortRecord(setDef.navigationBindings);
     entitySetsOut[setName] = {
-      entityType: entityKeyMap.fqnToRuntimeKey.get(setDef.entityType) ?? setDef.entityType,
+      entityType: entityMap.get(setDef.entityType) ?? setDef.entityType,
       ...(Object.keys(sortedBindings).length > 0 ? { navigationBindings: sortedBindings } : {}),
     };
   }
 
   const singletonsOut: Record<string, RuntimeSingletonDef> = {};
-  for (const [sName, sDef] of Object.entries(prunedSingletons)) {
+  for (const sName in prunedSingletons) {
+    const sDef = prunedSingletons[sName]!;
     const sortedBindings = sortRecord(sDef.navigationBindings);
     singletonsOut[sName] = {
-      entityType: entityKeyMap.fqnToRuntimeKey.get(sDef.entityType) ?? sDef.entityType,
+      entityType: entityMap.get(sDef.entityType) ?? sDef.entityType,
       ...(Object.keys(sortedBindings).length > 0 ? { navigationBindings: sortedBindings } : {}),
     };
   }
 
   const convertOperation = (op: CsdlOperationDef): RuntimeOperationDef => {
     const paramsOut: Record<string, TypeRef> = {};
-    for (const [paramName, paramRef] of Object.entries(op.parameters)) {
+    for (const paramName in op.parameters) {
       setOwnProperty(
         paramsOut,
         paramName,
-        remapTypeRef(
-          paramRef,
-          enumKeyMap.fqnToRuntimeKey,
-          complexKeyMap.fqnToRuntimeKey,
-          entityKeyMap.fqnToRuntimeKey,
-        ),
+        remapTypeRef(op.parameters[paramName]!, enumMap, complexMap, entityMap),
       );
     }
     const bindingEntityKey =
       op.isBound && op.bindingEntityType !== undefined
-        ? (entityKeyMap.fqnToRuntimeKey.get(op.bindingEntityType) ?? op.bindingEntityType)
+        ? (entityMap.get(op.bindingEntityType) ?? op.bindingEntityType)
         : undefined;
 
     return {
@@ -882,15 +1068,10 @@ export function finalizeCsdlModel(model: CsdlModel): FinalizedCsdlModel {
         ? { bindingEntityType: bindingEntityKey }
         : {}),
       ...(op.isBound ? { bindingCollection: op.bindingCollection } : {}),
-      parameters: sortRecord(paramsOut),
+      parameters: paramsOut,
       ...(op.returnType !== undefined
         ? {
-            returnType: remapTypeRef(
-              op.returnType,
-              enumKeyMap.fqnToRuntimeKey,
-              complexKeyMap.fqnToRuntimeKey,
-              entityKeyMap.fqnToRuntimeKey,
-            ),
+            returnType: remapTypeRef(op.returnType, enumMap, complexMap, entityMap),
           }
         : {}),
     };

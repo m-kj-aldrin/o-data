@@ -37,7 +37,7 @@ export function encodeODataUriComponent(value: string): string {
 }
 
 function escapeODataStringLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
+  return value.indexOf("'") === -1 ? `'${value}'` : `'${value.replace(/'/g, "''")}'`;
 }
 
 function resolveEnumQualifiedName(
@@ -85,11 +85,26 @@ function lookupEnumDef(target: string, index: SchemaIndex): RuntimeEnumDef | und
   return undefined;
 }
 
-function resolveEnumMemberString(
-  value: unknown,
-  typeRef: EnumTypeRef,
-  index: SchemaIndex,
-): { readonly qualifiedEnumName: string; readonly memberLiteral: string } {
+interface CachedEnumMeta {
+  readonly qualifiedEnumName: string;
+  readonly isFlags: boolean;
+  readonly members: Readonly<Record<string, number>>;
+  readonly byValue: Map<number, string>;
+  readonly singleBitFlags: ReadonlyArray<readonly [string, number]>;
+  readonly multiBitFlagsDesc: ReadonlyArray<readonly [string, number]>;
+}
+
+const enumMetaCache = new WeakMap<SchemaIndex, Map<string, CachedEnumMeta>>();
+
+function getEnumMeta(typeRef: EnumTypeRef, index: SchemaIndex): CachedEnumMeta {
+  let byTarget = enumMetaCache.get(index);
+  if (byTarget) {
+    const cached = byTarget.get(typeRef.target);
+    if (cached) {
+      return cached;
+    }
+  }
+
   const enumDef = lookupEnumDef(typeRef.target, index);
   if (!enumDef) {
     throw new Error(`Unknown enum type "${typeRef.target}"`);
@@ -97,16 +112,61 @@ function resolveEnumMemberString(
 
   const qualifiedEnumName = resolveEnumQualifiedName(typeRef, enumDef, index);
   const members = enumDef.members;
+  const byValue = new Map<number, string>();
+  const singleBitFlags: Array<readonly [string, number]> = [];
+  const multiBitFlagsDesc: Array<readonly [string, number]> = [];
+
+  for (const memberName in members) {
+    const memberValue = members[memberName]!;
+    if (!byValue.has(memberValue)) {
+      byValue.set(memberValue, memberName);
+    }
+    if (enumDef.isFlags && memberValue > 0) {
+      if ((memberValue & (memberValue - 1)) === 0) {
+        singleBitFlags.push([memberName, memberValue]);
+      } else {
+        multiBitFlagsDesc.push([memberName, memberValue]);
+      }
+    }
+  }
+  if (multiBitFlagsDesc.length > 1) {
+    multiBitFlagsDesc.sort((a, b) => b[1] - a[1]);
+  }
+
+  const meta: CachedEnumMeta = {
+    qualifiedEnumName,
+    isFlags: enumDef.isFlags,
+    members,
+    byValue,
+    singleBitFlags,
+    multiBitFlagsDesc,
+  };
+
+  if (!byTarget) {
+    byTarget = new Map<string, CachedEnumMeta>();
+    enumMetaCache.set(index, byTarget);
+  }
+  byTarget.set(typeRef.target, meta);
+  return meta;
+}
+
+function resolveEnumMemberString(
+  value: unknown,
+  typeRef: EnumTypeRef,
+  index: SchemaIndex,
+): { readonly qualifiedEnumName: string; readonly memberLiteral: string } {
+  const meta = getEnumMeta(typeRef, index);
+  const { qualifiedEnumName, members } = meta;
 
   if (typeof value === 'string') {
-    if (Object.prototype.hasOwnProperty.call(members, value)) {
+    if (Object.hasOwn(members, value)) {
       return { qualifiedEnumName, memberLiteral: value };
     }
-    if (enumDef.isFlags && value.includes(',')) {
+    if (meta.isFlags && value.indexOf(',') !== -1) {
       const parts = value.split(',').map((part) => part.trim());
       if (
         parts.length > 0 &&
-        parts.every((part) => part.length > 0 && Object.prototype.hasOwnProperty.call(members, part))
+        parts.every((part) => part.length > 0 && Object.hasOwn(members, part))
       ) {
         return { qualifiedEnumName, memberLiteral: parts.join(',') };
       }
@@ -119,35 +179,28 @@ function resolveEnumMemberString(
       throw new Error(`Expected integer enum value for "${typeRef.target}", got ${value}`);
     }
 
-    const entries = Object.entries(members);
-    for (const [memberName, memberValue] of entries) {
-      if (memberValue === value) {
-        return { qualifiedEnumName, memberLiteral: memberName };
-      }
+    const exact = meta.byValue.get(value);
+    if (exact !== undefined) {
+      return { qualifiedEnumName, memberLiteral: exact };
     }
 
-    if (enumDef.isFlags && value > 0) {
+    if (meta.isFlags && value > 0) {
       let remaining = value;
       const matched: string[] = [];
 
-      // Prefer single-bit flags first to produce canonical flag combinations (e.g., Read,Write).
-      for (const [memberName, memberValue] of entries) {
-        if (
-          memberValue > 0 &&
-          (memberValue & (memberValue - 1)) === 0 &&
-          (remaining & memberValue) === memberValue
-        ) {
+      const single = meta.singleBitFlags;
+      for (let i = 0; i < single.length; i++) {
+        const [memberName, memberValue] = single[i]!;
+        if ((remaining & memberValue) === memberValue) {
           matched.push(memberName);
           remaining &= ~memberValue;
         }
       }
 
       if (remaining !== 0) {
-        const multiBitEntries = entries
-          .filter(([, memberValue]) => memberValue > 0 && (memberValue & (memberValue - 1)) !== 0)
-          .sort((a, b) => b[1] - a[1]);
-
-        for (const [memberName, memberValue] of multiBitEntries) {
+        const multi = meta.multiBitFlagsDesc;
+        for (let i = 0; i < multi.length; i++) {
+          const [memberName, memberValue] = multi[i]!;
           if ((remaining & memberValue) === memberValue) {
             matched.push(memberName);
             remaining &= ~memberValue;
@@ -249,7 +302,10 @@ export function formatUrlLiteral(value: unknown, typeRef: TypeRef, index: Schema
       throw new Error(`Expected array for collection TypeRef, got ${typeof value}`);
     }
     const elementRef: TypeRef = { ...typeRef, collection: false };
-    const formatted = value.map((item) => formatUrlLiteral(item, elementRef, index));
+    const formatted = new Array<string>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      formatted[i] = formatUrlLiteral(value[i], elementRef, index);
+    }
     return `[${formatted.join(',')}]`;
   }
 
@@ -264,46 +320,40 @@ export function formatUrlLiteral(value: unknown, typeRef: TypeRef, index: Schema
 
   const edmType = typeRef.type;
 
-  if (edmType === 'Edm.String') {
-    if (typeof value !== 'string') {
-      throw new Error(`Expected string for Edm.String, got ${typeof value}`);
-    }
-    return escapeODataStringLiteral(value);
-  }
-
-  if (edmType === 'Edm.Boolean') {
-    if (typeof value !== 'boolean') {
-      throw new Error(`Expected boolean for Edm.Boolean, got ${typeof value}`);
-    }
-    return value ? 'true' : 'false';
-  }
-
-  if (NUMERIC_EDM_TYPES.has(edmType)) {
-    return String(validateFiniteNumber(value, edmType));
-  }
-
-  if (edmType === 'Edm.Guid') {
-    return validateEdmGuid(value);
-  }
-
-  if (edmType === 'Edm.Date') {
-    return validateEdmDate(value);
-  }
-
-  if (edmType === 'Edm.DateTimeOffset') {
-    return formatEdmDateTimeOffset(value);
-  }
-
-  if (edmType === 'Edm.TimeOfDay') {
-    return validateEdmTimeOfDay(value);
-  }
-
-  if (edmType === 'Edm.Duration') {
-    return `duration'${validateEdmDuration(value)}'`;
-  }
-
-  if (edmType === 'Edm.Binary') {
-    return `binary'${validateEdmBinary(value)}'`;
+  switch (edmType) {
+    case 'Edm.String':
+      if (typeof value !== 'string') {
+        throw new Error(`Expected string for Edm.String, got ${typeof value}`);
+      }
+      return escapeODataStringLiteral(value);
+    case 'Edm.Guid':
+      return validateEdmGuid(value);
+    case 'Edm.Int32':
+    case 'Edm.Int64':
+    case 'Edm.Decimal':
+    case 'Edm.Double':
+    case 'Edm.Int16':
+    case 'Edm.Byte':
+    case 'Edm.SByte':
+    case 'Edm.Single':
+      return String(validateFiniteNumber(value, edmType));
+    case 'Edm.Boolean':
+      if (typeof value !== 'boolean') {
+        throw new Error(`Expected boolean for Edm.Boolean, got ${typeof value}`);
+      }
+      return value ? 'true' : 'false';
+    case 'Edm.DateTimeOffset':
+      return formatEdmDateTimeOffset(value);
+    case 'Edm.Date':
+      return validateEdmDate(value);
+    case 'Edm.TimeOfDay':
+      return validateEdmTimeOfDay(value);
+    case 'Edm.Duration':
+      return `duration'${validateEdmDuration(value)}'`;
+    case 'Edm.Binary':
+      return `binary'${validateEdmBinary(value)}'`;
+    case 'Edm.Stream':
+      throw new Error('Edm.Stream values cannot be formatted as OData URL literals');
   }
 
   if (edmType.startsWith('Edm.Geography')) {
@@ -320,10 +370,6 @@ export function formatUrlLiteral(value: unknown, typeRef: TypeRef, index: Schema
     return `geometry'${value.replace(/'/g, "''")}'`;
   }
 
-  if (edmType === 'Edm.Stream') {
-    throw new Error('Edm.Stream values cannot be formatted as OData URL literals');
-  }
-
   // Edm.Untyped: format JSON primitive scalars explicitly without guessing string dates.
   if (typeof value === 'string') {
     return escapeODataStringLiteral(value);
@@ -336,6 +382,13 @@ export function formatUrlLiteral(value: unknown, typeRef: TypeRef, index: Schema
   }
 
   throw new Error(`Unsupported value for ${edmType}: ${typeof value}`);
+}
+
+function isUriSafeType(typeRef: TypeRef): boolean {
+  if (typeRef.kind !== 'primitive' || typeRef.collection) {
+    return false;
+  }
+  return typeRef.type === 'Edm.Guid' || NUMERIC_EDM_TYPES.has(typeRef.type);
 }
 
 /**
@@ -367,7 +420,9 @@ export function formatKeySegment(
     }
     const singleKey = keys[0]!;
     const literal = formatUrlLiteral(key, singleKey.type, index);
-    return `(${encodeODataUriComponent(literal)})`;
+    return isUriSafeType(singleKey.type)
+      ? `(${literal})`
+      : `(${encodeODataUriComponent(literal)})`;
   }
 
   if (
@@ -382,11 +437,16 @@ export function formatKeySegment(
   }
 
   const keyObj = key as Readonly<Record<string, unknown>>;
-  const providedKeys = Object.keys(keyObj);
-  const expectedKeyNames = new Set(keys.map((k) => k.name));
 
-  for (const providedKey of providedKeys) {
-    if (!expectedKeyNames.has(providedKey)) {
+  for (const providedKey in keyObj) {
+    let found = false;
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i]!.name === providedKey) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
       throw new Error(
         `Unexpected key property "${providedKey}" for entity type "${entityTypeName}"; expected [${keys
           .map((k) => k.name)
@@ -395,7 +455,8 @@ export function formatKeySegment(
     }
   }
 
-  for (const keyRef of keys) {
+  for (let i = 0; i < keys.length; i++) {
+    const keyRef = keys[i]!;
     const val = keyObj[keyRef.name];
     if (val === undefined || val === null) {
       throw new Error(
@@ -407,13 +468,18 @@ export function formatKeySegment(
   if (keys.length === 1) {
     const singleKey = keys[0]!;
     const literal = formatUrlLiteral(keyObj[singleKey.name], singleKey.type, index);
-    return `(${encodeODataUriComponent(literal)})`;
+    return isUriSafeType(singleKey.type)
+      ? `(${literal})`
+      : `(${encodeODataUriComponent(literal)})`;
   }
 
-  const pairs = keys.map((keyRef) => {
+  const pairs = new Array<string>(keys.length);
+  for (let i = 0; i < keys.length; i++) {
+    const keyRef = keys[i]!;
     const literal = formatUrlLiteral(keyObj[keyRef.name], keyRef.type, index);
-    return `${encodeODataUriComponent(keyRef.name)}=${encodeODataUriComponent(literal)}`;
-  });
+    const encodedVal = isUriSafeType(keyRef.type) ? literal : encodeODataUriComponent(literal);
+    pairs[i] = `${encodeODataUriComponent(keyRef.name)}=${encodedVal}`;
+  }
 
   return `(${pairs.join(',')})`;
 }
@@ -435,7 +501,11 @@ export function formatJsonValue(
       throw new Error(`Expected array for collection TypeRef, got ${typeof value}`);
     }
     const elementRef: TypeRef = { ...typeRef, collection: false };
-    return value.map((item) => formatJsonValue(item, elementRef, index));
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      out[i] = formatJsonValue(value[i], elementRef, index);
+    }
+    return out;
   }
 
   if (typeRef.kind === 'enum') {
@@ -479,49 +549,41 @@ export function formatJsonValue(
 
   const edmType = typeRef.type;
 
-  if (edmType === 'Edm.DateTimeOffset') {
-    return formatEdmDateTimeOffset(value);
+  switch (edmType) {
+    case 'Edm.String':
+      if (typeof value !== 'string') {
+        throw new Error(`Expected string for Edm.String, got ${typeof value}`);
+      }
+      return value;
+    case 'Edm.Int32':
+    case 'Edm.Int64':
+    case 'Edm.Decimal':
+    case 'Edm.Double':
+    case 'Edm.Int16':
+    case 'Edm.Byte':
+    case 'Edm.SByte':
+    case 'Edm.Single':
+      return validateFiniteNumber(value, edmType);
+    case 'Edm.Boolean':
+      if (typeof value !== 'boolean') {
+        throw new Error(`Expected boolean for Edm.Boolean, got ${typeof value}`);
+      }
+      return value;
+    case 'Edm.Guid':
+      return validateEdmGuid(value);
+    case 'Edm.DateTimeOffset':
+      return formatEdmDateTimeOffset(value);
+    case 'Edm.Date':
+      return validateEdmDate(value);
+    case 'Edm.TimeOfDay':
+      return validateEdmTimeOfDay(value);
+    case 'Edm.Duration':
+      return validateEdmDuration(value);
+    case 'Edm.Binary':
+      return validateEdmBinary(value);
+    default:
+      return value;
   }
-
-  if (edmType === 'Edm.Date') {
-    return validateEdmDate(value);
-  }
-
-  if (edmType === 'Edm.Boolean') {
-    if (typeof value !== 'boolean') {
-      throw new Error(`Expected boolean for Edm.Boolean, got ${typeof value}`);
-    }
-    return value;
-  }
-
-  if (NUMERIC_EDM_TYPES.has(edmType)) {
-    return validateFiniteNumber(value, edmType);
-  }
-
-  if (edmType === 'Edm.Guid') {
-    return validateEdmGuid(value);
-  }
-
-  if (edmType === 'Edm.TimeOfDay') {
-    return validateEdmTimeOfDay(value);
-  }
-
-  if (edmType === 'Edm.Duration') {
-    return validateEdmDuration(value);
-  }
-
-  if (edmType === 'Edm.Binary') {
-    return validateEdmBinary(value);
-  }
-
-  if (edmType === 'Edm.String') {
-    if (typeof value !== 'string') {
-      throw new Error(`Expected string for Edm.String, got ${typeof value}`);
-    }
-    return value;
-  }
-
-  return value;
 }
 
 function formatRecordFields(
@@ -530,16 +592,13 @@ function formatRecordFields(
   index: SchemaIndex,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [key, fieldValue] of Object.entries(input)) {
+  for (const key in input) {
+    const fieldValue = input[key];
     if (fieldValue === undefined) {
       continue;
     }
     const propType = properties[key];
-    if (propType) {
-      out[key] = formatJsonValue(fieldValue, propType, index);
-    } else {
-      out[key] = fieldValue;
-    }
+    out[key] = propType ? formatJsonValue(fieldValue, propType, index) : fieldValue;
   }
   return out;
 }
